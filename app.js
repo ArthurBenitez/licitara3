@@ -2,8 +2,8 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const STATES = [["AC","Acre"],["AL","Alagoas"],["AP","Amapá"],["AM","Amazonas"],["BA","Bahia"],["CE","Ceará"],["DF","Distrito Federal"],["ES","Espírito Santo"],["GO","Goiás"],["MA","Maranhão"],["MT","Mato Grosso"],["MS","Mato Grosso do Sul"],["MG","Minas Gerais"],["PA","Pará"],["PB","Paraíba"],["PR","Paraná"],["PE","Pernambuco"],["PI","Piauí"],["RJ","Rio de Janeiro"],["RN","Rio Grande do Norte"],["RS","Rio Grande do Sul"],["RO","Rondônia"],["RR","Roraima"],["SC","Santa Catarina"],["SP","São Paulo"],["SE","Sergipe"],["TO","Tocantins"]];
 const REGIONS = {Norte:["AC","AP","AM","PA","RO","RR","TO"],Nordeste:["AL","BA","CE","MA","PB","PE","PI","RN","SE"],"Centro-Oeste":["DF","GO","MT","MS"],Sudeste:["ES","MG","RJ","SP"],Sul:["PR","RS","SC"]};
-const FILTER_KEY = "licitara:filters";
-const SAVED_KEY = "licitara:saved";
+const FILTER_KEY = "licicred:filters";
+const SAVED_KEY = "licicred:saved";
 const REFRESH_MS = 20000;
 const state = {catalog:{},products:[],states:[],city:"",period:"open",search:"",sort:"date",page:1,pages:1,total:0,view:"opportunities",saved:[],opportunities:[],filterTab:"region",filterSnapshot:null,loading:false,pendingLoad:false,signature:""};
 
@@ -302,12 +302,12 @@ async function sendOpportunityChat(e){
 
 function openWhatsApp(message){window.open(`https://wa.me/5548991579450?text=${encodeURIComponent(message)}`,"_blank","noopener,noreferrer")}
 function openLoanModal(){openModal(`<div class="modal-header"><div><span class="eyebrow">PARCERIA PARA SUA EMPRESA</span><h2>Conte com a gente</h2></div><button class="modal-close" data-close-modal aria-label="Fechar">×</button></div><div class="modal-body"><div class="help-copy"><p>Está necessitando de empréstimo barato para alavancar sua empresa? Está precisando de ajuda de analistas para vender licitações mais facilmente? Fale com a gente!</p><p>Nossa equipe pode conversar com você sobre crédito e apoio especializado para participar de licitações.</p></div><button id="loan-whatsapp" class="whatsapp-cta"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></svg>FALAR COM UM ESPECIALISTA NO WHATSAPP</button></div>`,false);$("#loan-whatsapp").addEventListener("click",()=>openWhatsApp("Olá! Venho da sua agência e estou interessado na sua ajuda"))}
-function openHelpModal(){openModal(`<div class="modal-header"><div><span class="eyebrow">ESTAMOS AQUI PARA AJUDAR</span><h2>Fale com a Licitara</h2><p>Atendimento e dúvidas sobre licitações.</p></div><button class="modal-close" data-close-modal aria-label="Fechar">×</button></div><div class="modal-body"><div class="help-copy"><p>Nossa equipe pode ajudar você a entender a plataforma e os próximos passos para acompanhar uma oportunidade.</p><p>Atendimento pelo WhatsApp: segunda a sexta, em horário comercial.</p></div><button id="help-whatsapp" class="whatsapp-cta">CONVERSAR PELO WHATSAPP</button></div>`,false);$("#help-whatsapp").addEventListener("click",()=>openWhatsApp("Olá! Gostaria de auxílio para aprender sobre licitações"))}
+function openHelpModal(){openModal(`<div class="modal-header"><div><span class="eyebrow">ESTAMOS AQUI PARA AJUDAR</span><h2>Fale com a Licicred</h2><p>Atendimento e dúvidas sobre licitações.</p></div><button class="modal-close" data-close-modal aria-label="Fechar">×</button></div><div class="modal-body"><div class="help-copy"><p>Nossa equipe pode ajudar você a entender a plataforma e os próximos passos para acompanhar uma oportunidade.</p><p>Atendimento pelo WhatsApp: segunda a sexta, em horário comercial.</p></div><button id="help-whatsapp" class="whatsapp-cta">CONVERSAR PELO WHATSAPP</button></div>`,false);$("#help-whatsapp").addEventListener("click",()=>openWhatsApp("Olá! Gostaria de auxílio para aprender sobre licitações"))}
 
 let chatTyping=null;
 function chatScroll(box=$("#chat-messages")){if(box)box.scrollTop=box.scrollHeight}
 let chatPlaceholder=null;
-const SIDEBAR_KEY="licitara:sidebar-width";
+const SIDEBAR_KEY="licicred:sidebar-width";
 function sidebarWidthBounds(){const min=240;const max=Math.max(min,Math.min(560,Math.round(window.innerWidth*0.45)));return{min,max}}
 function setSidebarWidth(value,{persist=false}={}){
   const {min,max}=sidebarWidthBounds();

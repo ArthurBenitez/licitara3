@@ -1,11 +1,11 @@
-# Licitara: um único processo Python serve o front-end e a API.
+# Licicred: um único processo Python serve o front-end e a API.
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=8000 \
-    DATABASE_PATH=/data/licitara.db
+    DATABASE_PATH=/data/licicred.db
 
 WORKDIR /app
 

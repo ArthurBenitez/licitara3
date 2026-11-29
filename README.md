@@ -1,4 +1,4 @@
-﻿# Licitara
+﻿# Licicred
 
 Plataforma web para localizar oportunidades de compras públicas compatíveis com pequenas e médias empresas brasileiras. A aplicação usa Python 3.10+ e SQLite, sem dependências externas de Python ou Node.
 
@@ -14,7 +14,7 @@ No PowerShell, na pasta do projeto:
 python server.py
 ```
 
-Abra `http://127.0.0.1:8000`. O banco SQLite é criado automaticamente em `data/licitara.db` e guarda somente o cache das oportunidades consultadas.
+Abra `http://127.0.0.1:8000`. O banco SQLite é criado automaticamente em `data/licicred.db` e guarda somente o cache das oportunidades consultadas.
 
 ## Fontes e comportamento dos dados
 
@@ -48,7 +48,7 @@ A aplicação é um processo Python único (servidor HTTP + SQLite + coletores e
 O `render.yaml` descreve o serviço, as variáveis e o health check em `/health`.
 
 1. Envie o repositório para o GitHub.
-2. No painel do Render, **New → Blueprint** e escolha o repositório. O Render lê o `render.yaml` e cria o serviço `licitara`.
+2. No painel do Render, **New → Blueprint** e escolha o repositório. O Render lê o `render.yaml` e cria o serviço `licitara` (o nome do serviço no Render pode ser trocado depois em **Settings → Name**; o domínio público é independente dele).
 3. Para o chat com IA, defina `OPENAI_API_KEY` em **Environment** (nunca no código).
 4. O endereço HTTPS público já entrega front-end e API no mesmo processo.
 
@@ -56,11 +56,11 @@ Limites do plano gratuito, que fazem parte do comportamento esperado:
 
 - O serviço **hiberna após 15 minutos sem acesso**. O primeiro acesso depois disso leva alguns segundos para acordar.
 - **Não há disco persistente**: o SQLite é recriado a cada deploy ou reinício e o cache do PNCP volta vazio. A aplicação se recupera sozinha (o coletor repovoa em segundos), mas nada é preservado entre reinícios.
-- Para manter o banco entre reinícios e o serviço sempre quente, troque `plan: free` por `plan: starter` no `render.yaml`, descomente o bloco `disk` (montado em `/data`) e confirme que `DATABASE_PATH` é `/data/licitara.db`.
+- Para manter o banco entre reinícios e o serviço sempre quente, troque `plan: free` por `plan: starter` no `render.yaml`, descomente o bloco `disk` (montado em `/data`) e confirme que `DATABASE_PATH` é `/data/licicred.db`.
 
 ### Domínio próprio
 
-No Render, abra **Settings → Custom Domains → Add Custom Domain** e informe `licitara.com.br`: o `www.licitara.com.br` é criado junto e redireciona para o domínio raiz. Depois, no painel de DNS de quem hospeda o domínio, troque os registros do site antigo por:
+No Render, abra **Settings → Custom Domains → Add Custom Domain** e informe `licicred.com.br`: o `www.licicred.com.br` é criado junto e redireciona para o domínio raiz. O domínio precisa estar registrado (Registro.br) antes de apontar para o Render. Depois, no painel de DNS de quem hospeda o domínio, crie os registros:
 
 | Tipo | Nome | Valor |
 | --- | --- | --- |
@@ -68,23 +68,23 @@ No Render, abra **Settings → Custom Domains → Add Custom Domain** e informe 
 | CNAME (ou ALIAS/ANAME) | `@` | `licitara-ncav.onrender.com` |
 | A (só se o provedor não aceitar CNAME/ALIAS na raiz) | `@` | `216.24.57.1` |
 
-Remova registros `AAAA` e qualquer redirecionamento antigo do domínio raiz. O Render emite o certificado TLS sozinho depois que o DNS propagar (basta clicar em **Verify** na mesma tela). Nenhuma alteração no código é necessária: o servidor atende qualquer domínio.
+O alvo `licitara-ncav.onrender.com` é o endereço atual do serviço no Render: ele não muda ao trocar de domínio (para trocá-lo, renomeie o serviço em **Settings → Name**). Remova registros `AAAA` e qualquer redirecionamento antigo do domínio raiz. O Render emite o certificado TLS sozinho depois que o DNS propagar (basta clicar em **Verify** na mesma tela). Nenhuma alteração no código é necessária: o servidor atende qualquer domínio.
 
 ### Opção 2 — VPS própria (Docker + proxy HTTPS)
 
 ```bash
-docker build -t licitara .
-docker run -d --name licitara --restart unless-stopped \
+docker build -t licicred .
+docker run -d --name licicred --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
-  -v /srv/licitara:/data \
-  -e HOST=0.0.0.0 -e PORT=8000 -e DATABASE_PATH=/data/licitara.db \
-  licitara
+  -v /srv/licicred:/data \
+  -e HOST=0.0.0.0 -e PORT=8000 -e DATABASE_PATH=/data/licicred.db \
+  licicred
 ```
 
 Na frente, um proxy com HTTPS (Caddy):
 
 ```
-licitara.seudominio.com {
+licicred.com.br {
     reverse_proxy 127.0.0.1:8000
 }
 ```
@@ -97,7 +97,7 @@ O proxy precisa de prazos generosos (a consulta ao PNCP pode levar alguns segund
 - `SIGTERM`/`SIGINT` derrubam o servidor com `shutdown()` em vez de cortar conexões no meio.
 - Servidor multithread com `daemon_threads`; uma exceção inesperada no coletor de fundo é registrada e repetida, sem matar o processo.
 - **Um único processo/instância**: cache e coleta vivem na memória do processo. Não escale horizontalmente compartilhando o mesmo SQLite em rede.
-- Inclua o arquivo do SQLite (ou `sqlite3 data/licitara.db ".backup ..."`) na rotina de backups. O banco guarda apenas cache de dados públicos.
+- Inclua o arquivo do SQLite (ou `sqlite3 data/licicred.db ".backup ..."`) na rotina de backups. O banco guarda apenas cache de dados públicos.
 - Use `HOST=0.0.0.0` somente dentro do container; o acesso externo deve passar pelo proxy com TLS.
 - Opcionalmente configure `OPENAI_API_KEY` e `OPENAI_MODEL` (variáveis de ambiente do serviço, nunca no repositório).
 

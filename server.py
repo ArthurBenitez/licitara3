@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = Path(os.environ.get("DATABASE_PATH", ROOT / "data" / "licitara.db"))
+DB_PATH = Path(os.environ.get("DATABASE_PATH", ROOT / "data" / "licicred.db"))
 PNCP_BASE = "https://pncp.gov.br/api/consulta"
 PNCP_DATA_BASE = "https://pncp.gov.br/api/pncp"
 API_CACHE = {}
@@ -273,7 +273,7 @@ def _retry_delay(exc, attempt):
 
 def fetch_json(url):
     global LAST_API_REQUEST, RATE_LIMIT_UNTIL
-    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Licitara/1.0 (public PNCP data)"})
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Licicred/1.0 (public PNCP data)"})
     for attempt in range(API_MAX_ATTEMPTS):
         with API_REQUEST_LOCK:
             wait = API_MIN_INTERVAL - (time.time() - LAST_API_REQUEST)
@@ -1361,7 +1361,7 @@ def ask_ai(question, opportunities, products, items=None, history=None, focus=Fa
     if items is not None and context:
         context[0]["published_items"] = items[:60]
     instruction = (
-        "Você é a assistente Licitara, especializada exclusivamente em licitações públicas brasileiras. "
+        "Você é a assistente Licicred, especializada exclusivamente em licitações públicas brasileiras. "
         "Responda em português, de forma clara para pequenas empresas. Use somente os registros PNCP "
         "incluídos no contexto. Nunca invente editais, preços, prazos, itens ou requisitos. Se um dado "
         "não estiver no contexto, diga que não foi informado e recomende conferir o edital oficial. "
@@ -1452,7 +1452,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Licitara/1.0"
+    server_version = "Licicred/1.0"
 
     def log_message(self, fmt, *args):
         if os.environ.get("APP_DEBUG") == "1":
@@ -1848,7 +1848,7 @@ def main():
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), stop)
 
-    print(f"Licitara disponível em http://{host}:{port}", flush=True)
+    print(f"Licicred disponível em http://{host}:{port}", flush=True)
     threading.Thread(target=warm_pncp_cache, daemon=True, name="pncp-cache-refresh").start()
     threading.Thread(target=fallback_collector, daemon=True, name="pncp-fallback-collector").start()
     try:
