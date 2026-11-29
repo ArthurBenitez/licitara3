@@ -1,11 +1,14 @@
-# Blueprint do Render: serviço Docker + disco persistente para o SQLite.
+# Blueprint do Render: serviço web Docker (plano gratuito, sem disco).
 # O Render injeta PORT; HOST e DATABASE_PATH são definidos aqui.
+# Sem disco o SQLite é recriado a cada deploy/hibernação; o app repovoa o
+# cache do PNCP sozinho. Para persistir, troque plan para starter e
+# descomente o bloco disk.
 services:
   - type: web
     name: licitara
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
     region: virginia
     healthCheckPath: /health
     autoDeploy: true
@@ -18,7 +21,7 @@ services:
         value: gpt-4o-mini
       - key: OPENAI_API_KEY
         sync: false
-    disk:
-      name: licitara-data
-      mountPath: /data
-      sizeGB: 1
+    # disk:
+    #   name: licitara-data
+    #   mountPath: /data
+    #   sizeGB: 1

@@ -43,17 +43,20 @@ Abra `http://127.0.0.1:8000`. O banco SQLite é criado automaticamente em `data/
 
 A aplicação é um processo Python único (servidor HTTP + SQLite + coletores em segundo plano) que serve tanto o front-end estático (`index.html`, `app.js`, `styles.css`) quanto a API. Ela precisa de um host com **processo sempre ligado** e **disco persistente** para o SQLite — plataformas serverless (Cloudflare Workers, Vercel, Lambda) não executam isso.
 
-### Opção 1 — Render (Docker + disco persistente)
+### Opção 1 — Render (Docker, plano gratuito)
 
-O `render.yaml` já descreve o serviço, o disco em `/data`, as variáveis e o health check em `/health`.
+O `render.yaml` descreve o serviço, as variáveis e o health check em `/health`.
 
 1. Envie o repositório para o GitHub.
-2. No painel do Render, **New → Blueprint** e escolha o repositório. O Render lê o `render.yaml` e cria o serviço `licitara` com o disco `licitara-data`.
+2. No painel do Render, **New → Blueprint** e escolha o repositório. O Render lê o `render.yaml` e cria o serviço `licitara`.
 3. Para o chat com IA, defina `OPENAI_API_KEY` em **Environment** (nunca no código).
-4. O primeiro deploy cria o banco em `/data/licitara.db`; ele sobrevive a reinícios e novos deploys.
-5. O endereço HTTPS público já entrega front-end e API no mesmo processo.
+4. O endereço HTTPS público já entrega front-end e API no mesmo processo.
 
-O disco persistente exige plano pago (Starter); o plano gratuito não tem disco, hiberna e perderia o cache a cada deploy. A região mais próxima é Virginia (us-east).
+Limites do plano gratuito, que fazem parte do comportamento esperado:
+
+- O serviço **hiberna após 15 minutos sem acesso**. O primeiro acesso depois disso leva alguns segundos para acordar.
+- **Não há disco persistente**: o SQLite é recriado a cada deploy ou reinício e o cache do PNCP volta vazio. A aplicação se recupera sozinha (o coletor repovoa em segundos), mas nada é preservado entre reinícios.
+- Para manter o banco entre reinícios e o serviço sempre quente, troque `plan: free` por `plan: starter` no `render.yaml`, descomente o bloco `disk` (montado em `/data`) e confirme que `DATABASE_PATH` é `/data/licitara.db`.
 
 ### Opção 2 — VPS própria (Docker + proxy HTTPS)
 
