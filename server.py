@@ -803,7 +803,7 @@ def fetch_opportunities(params):
             indexed, stamps = index_records(products, states, refresh)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             indexed = []
-    if period == "open" and not products and not wait_for_reserve(40, 5.0):
+    if period == "open" and not products and page == 1 and not wait_for_reserve(20, 3.0):
         # Primeira visita de um processo novo: espera a primeira pagina do
         # aquecimento e, se ela nao vier, faz uma coleta curta. A rota de
         # propostas fica de fora: leva 8 s por pagina e quase sempre responde 429.
