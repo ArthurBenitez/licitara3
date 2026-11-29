@@ -53,11 +53,13 @@ FALLBACK_MIN_READY = 200
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
 FALLBACK_PACE = 3.0
-# Hoje primeiro, página 1 de todas as modalidades, depois as páginas
-# seguintes e só então o dia anterior.
-FALLBACK_QUEUE = tuple((back, code, page) for back in range(FALLBACK_WINDOW_DAYS)
-                       for page in range(1, FALLBACK_PAGES + 1)
-                       for code in FALLBACK_MODALITIES)
+# Varre a semana em largura: a página 1 de cada modalidade cobre todos os dias
+# recentes antes de descer para a página 2. Antes a fila esgotava as 12 páginas
+# de hoje primeiro — de madrugada, quando o dia ainda tem poucas publicações,
+# a lista abria com dez editais e só crescia depois de vários minutos.
+FALLBACK_QUEUE = tuple((back, code, page) for page in range(1, FALLBACK_PAGES + 1)
+                       for code in FALLBACK_MODALITIES
+                       for back in range(FALLBACK_WINDOW_DAYS))
 FALLBACK_STORE = {}
 FALLBACK_LOCK = threading.Lock()
 FALLBACK_CURSOR = 0
@@ -65,6 +67,14 @@ FALLBACK_STAMP = 0.0
 FALLBACK_LAST_NEEDED = 0.0
 FALLBACK_PASS_DONE = 0.0
 FALLBACK_SEEDED = False
+# A pagina responde da ultima consulta e o PNCP e reconsultado em segundo
+# plano: antes cada visita esperava 8 s por pagina para so entao cair na reserva.
+RESPONSE_TTL = 20.0
+RESPONSES = {}
+RESPONSES_LOCK = threading.Lock()
+RESPONSE_REFRESHING = set()
+SEED_LOCK = threading.Lock()
+FALLBACK_LAST_SEED = 0.0
 # O PNCP filtra propostas pelo encerramento: sem janela, a consulta com a data
 # de hoje devolvia só quem fechava hoje e os filtros ficavam vazios.
 OPEN_WINDOW_DAYS = 15
@@ -636,16 +646,50 @@ def seed_fallback_from_db():
                 FALLBACK_STORE.setdefault(record["id"], record)
 
 
+def reserve_size():
+    with FALLBACK_LOCK:
+        return len(FALLBACK_STORE)
+
+
+def wait_for_reserve(min_ready=1, timeout=8.0):
+    """Espera a reserva ter pagina suficiente, sem segurar ate o fim da coleta."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if reserve_size() >= min_ready:
+            return True
+        time.sleep(0.25)
+    return reserve_size() >= min_ready
+
+
+def seed_reserve_now(seconds=8.0, max_requests=3, budget=45.0):
+    """Semeia a reserva sem repetir a tentativa a cada visita.
+
+    O orcamento curto e o intervalo entre tentativas mantem a primeira tela
+    rapida: se a reserva ainda esta pequena, quem chega recebe o que ja existe
+    e o coletor completa em segundo plano (a pagina atualiza sozinha).
+    """
+    global FALLBACK_LAST_SEED
+    if reserve_size() >= FALLBACK_MIN_READY:
+        return
+    if time.time() - FALLBACK_LAST_SEED < budget:
+        return
+    if not SEED_LOCK.acquire(timeout=20):
+        return
+    try:
+        # So coleta se ainda nao ha nada: quem esperou a vez encontra a reserva
+        # do aquecimento pronta e recebe a pagina na hora.
+        if reserve_size() == 0:
+            collect_fallback_pages(seconds=seconds, max_requests=max_requests)
+            FALLBACK_LAST_SEED = time.time()
+    finally:
+        SEED_LOCK.release()
+
+
 def fallback_records(states, _refresh):
     """Reserva: contratações recentes já coletadas, ampliadas em segundo plano."""
     global FALLBACK_LAST_NEEDED
     FALLBACK_LAST_NEEDED = time.time()
     seed_fallback_from_db()
-    with FALLBACK_LOCK:
-        ready = len(FALLBACK_STORE)
-    if ready < FALLBACK_MIN_READY:
-        # Clone novo, banco vazio: semeia agora para a tela não abrir quase vazia.
-        collect_fallback_pages(seconds=14.0, max_requests=4)
     with FALLBACK_LOCK:
         records = list(FALLBACK_STORE.values())
     if not records:
@@ -656,7 +700,7 @@ def fallback_records(states, _refresh):
 def fallback_collector():
     """Mantém milhares de contratações recentes enquanto a rota principal está fora."""
     global FALLBACK_CURSOR, FALLBACK_PASS_DONE
-    time.sleep(15)
+    time.sleep(5)
     while True:
         try:
             with FALLBACK_LOCK:
@@ -672,7 +716,11 @@ def fallback_collector():
                     time.sleep(30)
                     continue
                 FALLBACK_CURSOR = 0
-            collect_fallback_pages(seconds=90.0, max_requests=18)
+            made = collect_fallback_pages(seconds=90.0, max_requests=18)
+            with FALLBACK_LOCK:
+                size = len(FALLBACK_STORE)
+            print(f"[coletor] {size} editais na reserva (+{made} paginas nesta rodada)",
+                  flush=True)
             if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
                 FALLBACK_PASS_DONE = time.time()
             if RATE_LIMIT_UNTIL > time.time():
@@ -755,11 +803,30 @@ def fetch_opportunities(params):
             indexed, stamps = index_records(products, states, refresh)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             indexed = []
+    if period == "open" and not products and not wait_for_reserve(40, 5.0):
+        # Primeira visita de um processo novo: espera a primeira pagina do
+        # aquecimento e, se ela nao vier, faz uma coleta curta. A rota de
+        # propostas fica de fora: leva 8 s por pagina e quase sempre responde 429.
+        seed_reserve_now(seconds=6.0, max_requests=2, budget=0.0)
     if period == "future":
-        raw, stamps = future_records(states, refresh)
+        try:
+            raw, stamps = future_records(states, refresh)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            # Sem a consulta de futuras, a reserva ainda tem publicacoes
+            # recentes com abertura adiante: melhor que exemplos ficticios.
+            raw, stamps = fallback_records(states, refresh)
+            available = len(raw)
+            FETCH_STATE.fallback = True
     elif indexed:
         raw = indexed
         available = len(indexed)
+    elif reserve_size() > 0:
+        # Ja existe reserva coletada: responder com ela e imediato, sem esperar
+        # a rota de propostas (8 s por pagina) para so entao cair aqui. O
+        # coletor continua ampliando em segundo plano.
+        raw, stamps = fallback_records(states, refresh)
+        available = len(raw)
+        FETCH_STATE.fallback = True
     else:
         if local_filters:
             # Varrer o Brasil inteiro custa uma requisição por página: com muitos
@@ -845,9 +912,9 @@ def fetch_opportunities(params):
     if sort == "value":
         records.sort(key=lambda r: (r["valor"] is not None, r["valor"] or 0), reverse=True)
     elif period == "future":
-        records.sort(key=lambda r: r["abertura"] or "")
+        records.sort(key=lambda r: (r["abertura"] or "", r["publicacao"] or ""))
     else:
-        records.sort(key=lambda r: r["sessao"] or "", reverse=True)
+        sort_recent(records)
 
     filtered_total = len(records)
     if local_filters or getattr(FETCH_STATE, "fallback", False):
@@ -868,12 +935,31 @@ def fetch_opportunities(params):
                "stale": bool(getattr(FETCH_STATE, "stale", False)), "fallback": fallback,
                "updated_at": datetime.fromtimestamp(data_stamp).isoformat(timespec="seconds")}
     if fallback:
-        payload["warning"] = ("A consulta de propostas abertas do PNCP não respondeu agora. "
-                              f"Exibindo as {filtered_total} contratações publicadas nos últimos "
-                              f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, "
-                              "com as datas oficiais de cada uma. "
-                              "A lista cresce sozinha em segundo plano enquanto o PNCP não voltar.")
+        if period == "future":
+            payload["warning"] = (f"A consulta de licitações futuras do PNCP não respondeu agora. "
+                                  f"Exibindo as {filtered_total} contratações publicadas nos últimos "
+                                  f"{FALLBACK_WINDOW_DAYS} dias com abertura de propostas adiante. "
+                                  "A lista cresce sozinha em segundo plano.")
+        else:
+            payload["warning"] = (f"Exibindo as {filtered_total} contratações publicadas no PNCP nos últimos "
+                                  f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
+                                  "oficiais de cada uma e as mais recentes no topo. A lista cresce sozinha "
+                                  "em segundo plano.")
     return payload
+
+def sort_recent(records):
+    """Publicacao mais recente primeiro, com desempates estaveis.
+
+    Antes a lista vinha pelo encerramento das propostas e mudava de ordem entre
+    uma atualizacao e outra. Duas ordenacoes estaveis (id e depois data) mantem
+    a lista previsivel entre as atualizacoes automaticas.
+    """
+    records.sort(key=lambda r: str(r.get("id") or ""))
+    records.sort(key=lambda r: (clean(r.get("publicacao")) or clean(r.get("abertura"))
+                                or clean(r.get("sessao")), clean(r.get("sessao"))),
+                 reverse=True)
+    return records
+
 
 def persist_opportunities(records):
     with connect() as db:
@@ -943,7 +1029,7 @@ def stored_result(params):
     if params.get("sort") == "value":
         records.sort(key=lambda r: (r.get("valor") is not None, r.get("valor") or 0), reverse=True)
     else:
-        records.sort(key=lambda r: r.get("sessao") or "", reverse=True)
+        sort_recent(records)
     total = len(records)
     page = max(1, min(50, int(params.get("page") or 1)))
     start = (page - 1) * PAGE_SIZE
@@ -1446,7 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/opportunities":
             params = self.query_params()
             try:
-                return self.send_json(200, fetch_opportunities(params))
+                return self.send_json(200, cached_response(params))
             except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
                 stored = stored_result(params)
                 if stored["total"]:
@@ -1650,19 +1736,79 @@ class Handler(BaseHTTPRequestHandler):
                                     "focus": record["id"], "opportunities": [record]})
 
 
+def response_key(params):
+    """Identidade da consulta: mesma combinacao de filtros, mesma resposta."""
+    return json.dumps({
+        "q": fold_text(clean(params.get("q"))),
+        "city": fold_text(clean(params.get("city"))),
+        "states": sorted(clean(s).upper() for s in params.get("states") or []),
+        "sort": clean(params.get("sort")) or "date",
+        "page": str(params.get("page") or 1),
+        "period": params.get("period") if params.get("period") in PERIODS else "open",
+        "products": [clean(p).casefold() for p in params.get("products") or [] if clean(p)],
+        "min_value": clean(params.get("min_value")),
+    }, sort_keys=True, ensure_ascii=False)
+
+
+def build_response(params):
+    payload = fetch_opportunities(params)
+    with RESPONSES_LOCK:
+        RESPONSES[response_key(params)] = (time.time(), payload)
+        while len(RESPONSES) > 120:
+            RESPONSES.pop(next(iter(RESPONSES)))
+    return payload
+
+
+def refresh_response(params):
+    """Recalcula em segundo plano sem segurar a resposta de quem esta na pagina."""
+    key = response_key(params)
+    with RESPONSES_LOCK:
+        if key in RESPONSE_REFRESHING:
+            return
+        RESPONSE_REFRESHING.add(key)
+    try:
+        build_response(dict(params, refresh=True))
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
+        pass
+    finally:
+        with RESPONSES_LOCK:
+            RESPONSE_REFRESHING.discard(key)
+
+
+def cached_response(params):
+    """Responde na hora com a ultima consulta e renova em segundo plano."""
+    key = response_key(params)
+    with RESPONSES_LOCK:
+        entry = RESPONSES.get(key)
+    if entry is None or params.get("refresh"):
+        return build_response(params)
+    stamp, payload = entry
+    if time.time() - stamp > RESPONSE_TTL:
+        threading.Thread(target=refresh_response, args=(params,), daemon=True).start()
+    return payload
+
+
+DEFAULT_QUERIES = tuple({"q": "", "city": "", "states": [], "sort": "date", "page": "1",
+                         "products": [], "period": period, "min_value": None}
+                        for period in PERIODS)
+
+
 def warm_pncp_cache():
-    """Mantém o cache quente para o site responder na hora, inclusive em tempo real."""
-    # Espera a primeira página carregar: aquecer junto com o primeiro acesso só
-    # dividia o limite de requisições do PNCP e deixava a tela lenta.
-    time.sleep(10)
+    """Deixa a primeira pagina pronta antes do primeiro visitante."""
+    seed_fallback_from_db()
+    seed_reserve_now(seconds=6.0, max_requests=2, budget=0.0)
+    for params in DEFAULT_QUERIES:
+        try:
+            build_response(params)
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
+            print(f"[aquecimento] primeira pagina indisponivel: {exc!r}", flush=True)
     while True:
-        for period in ("open", "future"):
-            try:
-                fetch_opportunities({"q": "", "city": "", "states": [], "sort": "date", "page": 1,
-                                     "products": [], "period": period, "refresh": True})
-            except Exception:
-                pass
         time.sleep(WARM_INTERVAL)
+        for params in DEFAULT_QUERIES:
+            try:
+                build_response(dict(params, refresh=True))
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
+                pass
 
 class Server(ThreadingHTTPServer):
     """Servidor multithread que encerra sem deixar conexões presas no SIGTERM."""

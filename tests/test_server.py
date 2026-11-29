@@ -20,11 +20,15 @@ class PublicApiTests(unittest.TestCase):
         server.API_CACHE.clear()
         server.ITEMS_CACHE.clear()
         server.INDEX_CACHE.clear()
+        server.RESPONSES.clear()
         server.PROPOSTA_DOWN_UNTIL = 0.0
         server.FALLBACK_STORE.clear()
         server.FALLBACK_CURSOR = 0
         server.FALLBACK_LAST_NEEDED = 0.0
         server.FALLBACK_SEEDED = False
+        server.FALLBACK_LAST_SEED = 0.0
+        self.old_wait_for_reserve = server.wait_for_reserve
+        server.wait_for_reserve = lambda *args, **kwargs: False
         server.init_db()
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -38,9 +42,12 @@ class PublicApiTests(unittest.TestCase):
         self.thread.join(timeout=3)
         server.DB_PATH = self.old_db_path
         server.API_CACHE.clear()
+        server.RESPONSES.clear()
         server.PROPOSTA_DOWN_UNTIL = 0.0
         server.FALLBACK_STORE.clear()
         server.FALLBACK_CURSOR = 0
+        server.FALLBACK_LAST_SEED = 0.0
+        server.wait_for_reserve = self.old_wait_for_reserve
         self.temp_dir.cleanup()
 
     def request(self, path, payload=None):
@@ -84,10 +91,33 @@ class PublicApiTests(unittest.TestCase):
             calls.append((uf, page, refresh))
             return {"data": [], "totalPaginas": 1}, server.time.time()
 
-        with patch.object(server, "proposta_page", side_effect=fake_page):
+        with patch.object(server, "proposta_page", side_effect=fake_page), \
+                patch.object(server, "seed_reserve_now", return_value=None):
             result = server.fetch_opportunities({"states": ["SC", "PR"], "page": 2, "products": [], "sort": "date"})
         self.assertEqual(calls, [("PR", 2, False), ("SC", 2, False)])
         self.assertEqual(result["total"], 0)
+
+    def test_list_shows_the_most_recently_published_first(self):
+        deadline = (datetime.now() + timedelta(days=5)).isoformat(timespec="seconds")
+
+        def record(control, published):
+            return {"numeroControlePNCP": control, "objetoCompra": "Objeto",
+                    "modalidadeNome": "Pregão Eletrônico", "dataAberturaProposta": deadline,
+                    "dataEncerramentoProposta": deadline, "dataPublicacaoPncp": published,
+                    "valorTotalEstimado": 10.0,
+                    "orgaoEntidade": {"razaoSocial": "Órgão", "cnpj": "555"},
+                    "unidadeOrgao": {"ufSigla": "SC", "municipioNome": "Florianópolis"}}
+
+        page = {"data": [record("555-1-1/2026", "2026-11-20T09:00:00"),
+                          record("555-1-2/2026", "2026-11-28T09:00:00"),
+                          record("555-1-3/2026", "2026-11-24T09:00:00")],
+                "totalRegistros": 3, "totalPaginas": 1}
+        with patch.object(server, "index_records", return_value=([], [])), \
+                patch.object(server, "seed_reserve_now", return_value=None), \
+                patch.object(server, "proposta_page", return_value=(page, server.time.time())):
+            result = server.fetch_opportunities({"states": ["SC"], "products": [], "sort": "date"})
+        self.assertEqual([r["id"] for r in result["opportunities"]],
+                         ["555-1-2/2026", "555-1-3/2026", "555-1-1/2026"])
 
     def test_future_period_keeps_only_openings_ahead(self):
         soon = (datetime.now() + timedelta(days=4)).isoformat(timespec="seconds")
@@ -218,6 +248,7 @@ class PublicApiTests(unittest.TestCase):
             record("111-1-4/2026", "Contrato de exames de ressonância magnética"),
         ], "totalRegistros": 4, "totalPaginas": 1}
         with patch.object(server, "index_records", return_value=([], [])), \
+                patch.object(server, "seed_reserve_now", return_value=None), \
                 patch.object(server, "proposta_page", return_value=(page, server.time.time())):
             result = server.fetch_opportunities({"states": ["SC"], "page": 1, "sort": "date",
                                                  "products": ["Cadeira", "Bomba hidráulica", "Comunicação visual"]})
