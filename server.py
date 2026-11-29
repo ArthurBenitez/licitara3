@@ -1,8 +1,9 @@
-import ipaddress
+﻿import ipaddress
 import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import threading
 import time
@@ -27,6 +28,7 @@ API_MAX_ATTEMPTS = 2
 API_REQUEST_LOCK = threading.Lock()
 LAST_API_REQUEST = 0.0
 API_MIN_INTERVAL = 1.0
+STARTED_AT = time.time()
 RATE_LIMIT_UNTIL = 0.0
 # Quando a rota de propostas abertas falha, ela fica de castigo por um minuto
 # para a página não esperar o tempo limite em cada acesso.
@@ -656,27 +658,33 @@ def fallback_collector():
     global FALLBACK_CURSOR, FALLBACK_PASS_DONE
     time.sleep(15)
     while True:
-        with FALLBACK_LOCK:
-            size = len(FALLBACK_STORE)
-        in_use = time.time() - FALLBACK_LAST_NEEDED < 1800
-        if not in_use or size >= FALLBACK_TARGET:
-            time.sleep(30)
-            continue
-        if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
-            # Passou por todas as páginas: recomeça depois de meia hora para
-            # pegar o que foi publicado nesse meio-tempo.
-            if time.time() - FALLBACK_PASS_DONE < 1800:
+        try:
+            with FALLBACK_LOCK:
+                size = len(FALLBACK_STORE)
+            in_use = time.time() - FALLBACK_LAST_NEEDED < 1800
+            if not in_use or size >= FALLBACK_TARGET:
                 time.sleep(30)
                 continue
-            FALLBACK_CURSOR = 0
-        collect_fallback_pages(seconds=90.0, max_requests=18)
-        if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
-            FALLBACK_PASS_DONE = time.time()
-        if RATE_LIMIT_UNTIL > time.time():
-            # O limite é do IP inteiro: o coletor cede a vez para a página,
-            # os itens e o download do edital enquanto o PNCP pede pausa.
-            time.sleep(max(20.0, RATE_LIMIT_UNTIL - time.time()))
-        time.sleep(5)
+            if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
+                # Passou por todas as páginas: recomeça depois de meia hora para
+                # pegar o que foi publicado nesse meio-tempo.
+                if time.time() - FALLBACK_PASS_DONE < 1800:
+                    time.sleep(30)
+                    continue
+                FALLBACK_CURSOR = 0
+            collect_fallback_pages(seconds=90.0, max_requests=18)
+            if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
+                FALLBACK_PASS_DONE = time.time()
+            if RATE_LIMIT_UNTIL > time.time():
+                # O limite é do IP inteiro: o coletor cede a vez para a página,
+                # os itens e o download do edital enquanto o PNCP pede pausa.
+                time.sleep(max(20.0, RATE_LIMIT_UNTIL - time.time()))
+            time.sleep(5)
+        except Exception as exc:  # disco cheio, banco travado, etc.
+            # Uma falha inesperada não pode encerrar o coletor em silêncio,
+            # que era o que deixava a lista parada até reiniciar o processo.
+            print(f"[coletor] erro inesperado: {exc!r}", flush=True)
+            time.sleep(30)
 
 
 def future_records(states, refresh, days=FUTURE_WINDOW_DAYS):
@@ -1343,6 +1351,14 @@ def document_filename(document, content_type):
     return stem + extension
 
 
+# Somente estes arquivos são públicos. Antes qualquer caminho da pasta era
+# servido, então /server.py, .env ou o próprio banco podiam ser baixados.
+STATIC_FILES = {"/": "index.html", "/index.html": "index.html",
+                "/app.js": "app.js", "/styles.css": "styles.css"}
+CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                 ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Licitara/1.0"
 
@@ -1368,20 +1384,37 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(size)
         return json.loads(raw.decode("utf-8")) if raw else {}
 
+    def health(self):
+        """Estado do processo e do banco, usado pelo health check da plataforma."""
+        try:
+            with connect() as db:
+                db.execute("SELECT 1").fetchone()
+            database_ok = True
+        except (sqlite3.Error, OSError):
+            database_ok = False
+        self.send_json(200 if database_ok else 503, {
+            "status": "ok" if database_ok else "degraded",
+            "database": database_ok,
+            "uptime_seconds": int(time.time() - STARTED_AT),
+        })
+
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path in ("/health", "/healthz", "/api/health"):
+            return self.health()
         if path.startswith("/api/"):
             return self.api_get(path)
-        file = ROOT / ("index.html" if path == "/" else path.lstrip("/"))
+        name = STATIC_FILES.get(path)
+        if name is None:
+            self.send_error(404)
+            return
+        target = ROOT / name
         try:
-            resolved = file.resolve()
-            if ROOT not in resolved.parents and resolved != ROOT / "index.html":
-                raise FileNotFoundError()
-            data = resolved.read_bytes()
+            data = target.read_bytes()
         except (OSError, ValueError):
             self.send_error(404)
             return
-        content_type = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}.get(resolved.suffix, "application/octet-stream")
+        content_type = CONTENT_TYPES.get(target.suffix, "application/octet-stream")
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -1631,11 +1664,39 @@ def warm_pncp_cache():
                 pass
         time.sleep(WARM_INTERVAL)
 
-if __name__ == "__main__":
+class Server(ThreadingHTTPServer):
+    """Servidor multithread que encerra sem deixar conexões presas no SIGTERM."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
     init_db()
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
-    print(f"Licitara disponível em http://{host}:{port}")
+    httpd = Server((host, port), Handler)
+    stopping = threading.Event()
+
+    def stop(signum, _frame):
+        if stopping.is_set():
+            return
+        stopping.set()
+        print(f"Sinal {signum} recebido: encerrando o servidor...", flush=True)
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for name in ("SIGTERM", "SIGINT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+
+    print(f"Licitara disponível em http://{host}:{port}", flush=True)
     threading.Thread(target=warm_pncp_cache, daemon=True, name="pncp-cache-refresh").start()
     threading.Thread(target=fallback_collector, daemon=True, name="pncp-fallback-collector").start()
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

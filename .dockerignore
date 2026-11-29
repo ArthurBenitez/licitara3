@@ -1,0 +1,13 @@
+.git/
+.gitignore
+.freebuff/
+data/
+tests/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+README.md
+Dockerfile
+.dockerignore

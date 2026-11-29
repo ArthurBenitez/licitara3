@@ -1,0 +1,24 @@
+# Blueprint do Render: serviço Docker + disco persistente para o SQLite.
+# O Render injeta PORT; HOST e DATABASE_PATH são definidos aqui.
+services:
+  - type: web
+    name: licitara
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: virginia
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_PATH
+        value: /data/licitara.db
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: OPENAI_API_KEY
+        sync: false
+    disk:
+      name: licitara-data
+      mountPath: /data
+      sizeGB: 1

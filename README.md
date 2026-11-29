@@ -1,4 +1,4 @@
-# Licitara
+﻿# Licitara
 
 Plataforma web para localizar oportunidades de compras públicas compatíveis com pequenas e médias empresas brasileiras. A aplicação usa Python 3.10+ e SQLite, sem dependências externas de Python ou Node.
 
@@ -39,12 +39,52 @@ Abra `http://127.0.0.1:8000`. O banco SQLite é criado automaticamente em `data/
 | GET | `/api/opportunities/{id}/download` | Baixa o arquivo do edital publicado pelo órgão (anexo). |
 | POST | `/api/chat` | `{"message": "...", "products": ["..."]}`. Sem conta e sem histórico persistido. |
 
-## Produção
+## Implantação em produção
 
-1. Sirva atrás de um proxy HTTPS e defina `HOST`/`PORT` conforme a infraestrutura.
-2. Aplique limites de taxa no proxy: o servidor já espaça as chamadas ao PNCP em 1s, usa cache de cinco minutos e serve dados salvos quando a fonte falha, mas continua sendo um único processo.
-3. Inclua backups do SQLite no processo operacional. O banco contém apenas cache de dados públicos.
-4. Opcionalmente configure `OPENAI_API_KEY` e `OPENAI_MODEL`. O servidor envia à API de IA apenas a pergunta e até cinco registros PNCP recuperados. Sem a chave, o chat usa busca determinística nos registros oficiais persistidos.
+A aplicação é um processo Python único (servidor HTTP + SQLite + coletores em segundo plano) que serve tanto o front-end estático (`index.html`, `app.js`, `styles.css`) quanto a API. Ela precisa de um host com **processo sempre ligado** e **disco persistente** para o SQLite — plataformas serverless (Cloudflare Workers, Vercel, Lambda) não executam isso.
+
+### Opção 1 — Render (Docker + disco persistente)
+
+O `render.yaml` já descreve o serviço, o disco em `/data`, as variáveis e o health check em `/health`.
+
+1. Envie o repositório para o GitHub.
+2. No painel do Render, **New → Blueprint** e escolha o repositório. O Render lê o `render.yaml` e cria o serviço `licitara` com o disco `licitara-data`.
+3. Para o chat com IA, defina `OPENAI_API_KEY` em **Environment** (nunca no código).
+4. O primeiro deploy cria o banco em `/data/licitara.db`; ele sobrevive a reinícios e novos deploys.
+5. O endereço HTTPS público já entrega front-end e API no mesmo processo.
+
+O disco persistente exige plano pago (Starter); o plano gratuito não tem disco, hiberna e perderia o cache a cada deploy. A região mais próxima é Virginia (us-east).
+
+### Opção 2 — VPS própria (Docker + proxy HTTPS)
+
+```bash
+docker build -t licitara .
+docker run -d --name licitara --restart unless-stopped \
+  -p 127.0.0.1:8000:8000 \
+  -v /srv/licitara:/data \
+  -e HOST=0.0.0.0 -e PORT=8000 -e DATABASE_PATH=/data/licitara.db \
+  licitara
+```
+
+Na frente, um proxy com HTTPS (Caddy):
+
+```
+licitara.seudominio.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+O proxy precisa de prazos generosos (a consulta ao PNCP pode levar alguns segundos) e de limite de corpo baixo (o servidor aceita no máximo 100 KB por POST).
+
+### O que mantém front-end e back-end estáveis
+
+- `/health` responde `200` com processo e SQLite OK e `503` se o banco falhar — use como health check da plataforma ou do proxy.
+- `SIGTERM`/`SIGINT` derrubam o servidor com `shutdown()` em vez de cortar conexões no meio.
+- Servidor multithread com `daemon_threads`; uma exceção inesperada no coletor de fundo é registrada e repetida, sem matar o processo.
+- **Um único processo/instância**: cache e coleta vivem na memória do processo. Não escale horizontalmente compartilhando o mesmo SQLite em rede.
+- Inclua o arquivo do SQLite (ou `sqlite3 data/licitara.db ".backup ..."`) na rotina de backups. O banco guarda apenas cache de dados públicos.
+- Use `HOST=0.0.0.0` somente dentro do container; o acesso externo deve passar pelo proxy com TLS.
+- Opcionalmente configure `OPENAI_API_KEY` e `OPENAI_MODEL` (variáveis de ambiente do serviço, nunca no repositório).
 
 Na primeira inicialização, tabelas da versão com contas (`users`, `companies`, `sessions`, `approval_history`, `notifications`, `chat_history`) são removidas do banco local, já que o acesso não usa mais contas.
 
