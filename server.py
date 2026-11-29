@@ -75,6 +75,9 @@ RESPONSES_LOCK = threading.Lock()
 RESPONSE_REFRESHING = set()
 SEED_LOCK = threading.Lock()
 FALLBACK_LAST_SEED = 0.0
+# Muda a cada lote novo na reserva: a pagina 2 nao pode responder com um total
+# antigo so porque ninguem a consultou nos ultimos segundos.
+RESERVE_VERSION = 0
 # O PNCP filtra propostas pelo encerramento: sem janela, a consulta com a data
 # de hoje devolvia só quem fechava hoje e os filtros ficavam vazios.
 OPEN_WINDOW_DAYS = 15
@@ -564,6 +567,7 @@ def publicacao_page(code, page, back=0):
 
 def remember_fallback(records):
     """Acumula os editais recentes já baixados; o coletor só acrescenta novidades."""
+    global RESERVE_VERSION
     fresh = []
     with FALLBACK_LOCK:
         for record in records:
@@ -578,6 +582,8 @@ def remember_fallback(records):
             FALLBACK_STORE.update({r["id"]: r for r in ordered[:FALLBACK_TARGET]})
     if fresh:
         persist_opportunities(fresh)
+        with FALLBACK_LOCK:
+            RESERVE_VERSION += 1
     return len(fresh)
 
 
@@ -1752,8 +1758,11 @@ def response_key(params):
 
 def build_response(params):
     payload = fetch_opportunities(params)
+    # Consulta respondida pela reserva em memoria e barata de refazer: nesse caso
+    # nao vale devolver a versao anterior enquanto o PNCP e reconsultado.
+    cheap = bool(payload.get("fallback") or payload.get("demo"))
     with RESPONSES_LOCK:
-        RESPONSES[response_key(params)] = (time.time(), payload)
+        RESPONSES[response_key(params)] = (time.time(), RESERVE_VERSION, cheap, payload)
         while len(RESPONSES) > 120:
             RESPONSES.pop(next(iter(RESPONSES)))
     return payload
@@ -1782,7 +1791,11 @@ def cached_response(params):
         entry = RESPONSES.get(key)
     if entry is None or params.get("refresh"):
         return build_response(params)
-    stamp, payload = entry
+    stamp, version, cheap, payload = entry
+    if cheap and version != RESERVE_VERSION:
+        # Chegou lote novo na reserva: refaz na hora (milissegundos) para todas as
+        # paginas mostrarem o mesmo total.
+        return build_response(params)
     if time.time() - stamp > RESPONSE_TTL:
         threading.Thread(target=refresh_response, args=(params,), daemon=True).start()
     return payload
