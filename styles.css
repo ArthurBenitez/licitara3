@@ -218,8 +218,6 @@ body.sidebar-resizing .sidebar-resizer:before{opacity:1;background:#4bd3a6}
 .modality-tag{padding:4px 7px;border:1px solid #285545;border-radius:5px;background:#143128;color:#82dfb5;font-size:9px;font-weight:600}
 .status-tag{display:flex;align-items:center;gap:5px;color:#70d2a4;font-size:9px}
 .status-tag:before{width:5px;height:5px;border-radius:50%;background:#64d59e;content:""}
-.status-tag.closed{color:#d8a05c}
-.status-tag.closed:before{background:#d8a05c}
 .origin-tag{padding:3px 7px;border:1px solid #2d414a;border-radius:5px;color:#93a8aa;font-size:9px}
 .match-tag{display:flex;align-items:center;gap:4px;margin-left:auto;padding:3px 7px;border-radius:5px;background:#17372b;color:#94e3b1;font-size:9px}
 .match-tag svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2}

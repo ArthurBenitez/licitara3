@@ -729,12 +729,16 @@ def fallback_collector():
     time.sleep(5)
     while True:
         try:
+            with FALLBACK_LOCK:
+                size = len(FALLBACK_STORE)
+            in_use = time.time() - FALLBACK_LAST_NEEDED < 1800
+            if not in_use or size >= FALLBACK_TARGET:
+                time.sleep(30)
+                continue
             if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
-                # Passou por todas as páginas: recomeça em dez minutos para pegar
-                # o que foi publicado nesse meio-tempo. Antes esperava meia hora
-                # e parava de coletar quando ninguém visitava o site, então o
-                # total ficava travado até alguém voltar e esperar o intervalo.
-                if time.time() - FALLBACK_PASS_DONE < 600:
+                # Passou por todas as páginas: recomeça depois de meia hora para
+                # pegar o que foi publicado nesse meio-tempo.
+                if time.time() - FALLBACK_PASS_DONE < 1800:
                     time.sleep(30)
                     continue
                 FALLBACK_CURSOR = 0
@@ -900,10 +904,9 @@ def fetch_opportunities(params):
     if period == "future":
         records = [r for r in unique if _is_after(r["abertura"], current_time) and (not r["sessao"] or not _is_expired(r["sessao"], current_time))]
     else:
-        # A reserva guarda o que foi publicado, não só o que ainda recebe
-        # propostas: filtrar pelo encerramento deixava o total parado em ~1.500
-        # porque os editais antigos eram descartados na hora de exibir.
-        records = unique
+        # Só entram editais que ainda recebem propostas: processo vencido não
+        # serve para o visitante e não deve ocupar a lista.
+        records = [r for r in unique if not r["sessao"] or not _is_expired(r["sessao"], current_time)]
 
     if query_terms:
         # Todos os termos precisam aparecer: com um termo só, a lista enchia de
@@ -968,9 +971,9 @@ def fetch_opportunities(params):
                                   "A lista cresce sozinha em segundo plano.")
         else:
             payload["warning"] = (f"Exibindo as {filtered_total} contratações publicadas no PNCP nos últimos "
-                                  f"{FALLBACK_WINDOW_DAYS} dias, com as datas oficiais de cada uma e as mais "
-                                  "recentes no topo; as que já encerraram propostas aparecem marcadas. "
-                                  "A lista cresce sozinha em segundo plano.")
+                                  f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
+                                  "oficiais de cada uma e as mais recentes no topo. A lista cresce sozinha "
+                                  "em segundo plano.")
     return payload
 
 def sort_recent(records):
@@ -1029,8 +1032,8 @@ def stored_result(params):
     current_time = datetime.now()
     period = params.get("period") or "open"
     if period == "future":
-        records = [r for r in records if _is_after(r.get("abertura"), current_time)
-                   and (not r.get("sessao") or not _is_expired(r["sessao"], current_time))]
+        records = [r for r in records if _is_after(r.get("abertura"), current_time)]
+    records = [r for r in records if not r.get("sessao") or not _is_expired(r["sessao"], current_time)]
     states = set(params.get("states") or [])
     if states:
         records = [r for r in records if r.get("uf") in states]

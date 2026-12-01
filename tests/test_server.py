@@ -147,15 +147,15 @@ class PublicApiTests(unittest.TestCase):
         with server.FALLBACK_LOCK:
             self.assertEqual(server.FALLBACK_STORE["555-1-7/2026"]["valor"], 250.0)
 
-    def test_open_list_keeps_publications_whose_proposals_already_closed(self):
+    def test_open_list_discards_publications_whose_proposals_already_closed(self):
         past = (datetime.now() - timedelta(days=3)).isoformat(timespec="seconds")
         record = {"id": "777-1-1/2026", "titulo": "Objeto antigo", "orgao": "Órgão", "uf": "SC",
                   "sessao": past, "publicacao": past, "status": "Divulgada no PNCP", "valor": 100.0}
         server.remember_fallback([record])
         with patch.object(server, "seed_reserve_now", return_value=None):
             result = server.fetch_opportunities({"products": [], "sort": "date", "page": 1})
-        self.assertEqual([r["id"] for r in result["opportunities"]], ["777-1-1/2026"])
-        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["opportunities"], [])
+        self.assertEqual(result["total"], 0)
 
     def test_pncp_limit_never_becomes_a_silent_empty_list(self):
         with patch.object(server, "cached_json", side_effect=urllib.error.URLError("limite")):
