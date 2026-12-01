@@ -43,23 +43,24 @@ FUTURE_WINDOW_DAYS = 15
 # Consultar vários dias de uma vez devolve as publicações mais antigas primeiro
 # (só 16 em 50 ainda recebiam propostas); por isso a coleta pergunta um dia por
 # vez, começando hoje, onde praticamente todas as contratações estão abertas.
-FALLBACK_WINDOW_DAYS = 7
+FALLBACK_WINDOW_DAYS = 30
 # Pregão Eletrônico, Dispensa, Inexigibilidade, Concorrências, Pregão
 # Presencial e Leilão. Dispensa e Inexigibilidade são as de maior volume.
 FALLBACK_MODALITIES = (6, 8, 9, 4, 5, 7, 1)
 FALLBACK_PAGES = 12
-FALLBACK_TARGET = 4000
-FALLBACK_MIN_READY = 200
+FALLBACK_TARGET = 20000
+FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
-FALLBACK_PACE = 3.0
-# Varre a semana em largura: a página 1 de cada modalidade cobre todos os dias
-# recentes antes de descer para a página 2. Antes a fila esgotava as 12 páginas
-# de hoje primeiro — de madrugada, quando o dia ainda tem poucas publicações,
-# a lista abria com dez editais e só crescia depois de vários minutos.
+FALLBACK_PACE = 1.5
+# Varre os últimos 30 dias em largura, do dia mais novo para o mais antigo:
+# a página 1 de hoje em todas as modalidades, a página 1 de ontem, e assim por
+# diante, antes de descer para a página 2. Antes esgotava as 12 páginas de hoje
+# e, de madrugada, abria com dez editais e levava minutos para crescer. Agora o
+# topo da lista (o que o visitante vê) enche primeiro e o histórico vem depois.
 FALLBACK_QUEUE = tuple((back, code, page) for page in range(1, FALLBACK_PAGES + 1)
-                       for code in FALLBACK_MODALITIES
-                       for back in range(FALLBACK_WINDOW_DAYS))
+                       for back in range(FALLBACK_WINDOW_DAYS)
+                       for code in FALLBACK_MODALITIES)
 FALLBACK_STORE = {}
 FALLBACK_LOCK = threading.Lock()
 FALLBACK_CURSOR = 0
@@ -722,7 +723,7 @@ def fallback_collector():
                     time.sleep(30)
                     continue
                 FALLBACK_CURSOR = 0
-            made = collect_fallback_pages(seconds=90.0, max_requests=18)
+            made = collect_fallback_pages(seconds=120.0, max_requests=70)
             with FALLBACK_LOCK:
                 size = len(FALLBACK_STORE)
             print(f"[coletor] {size} editais na reserva (+{made} paginas nesta rodada)",
@@ -813,7 +814,7 @@ def fetch_opportunities(params):
         # Primeira visita de um processo novo: espera a primeira pagina do
         # aquecimento e, se ela nao vier, faz uma coleta curta. A rota de
         # propostas fica de fora: leva 8 s por pagina e quase sempre responde 429.
-        seed_reserve_now(seconds=6.0, max_requests=2, budget=0.0)
+        seed_reserve_now(seconds=6.0, max_requests=4, budget=0.0)
     if period == "future":
         try:
             raw, stamps = future_records(states, refresh)
@@ -991,7 +992,7 @@ def stored_snapshot():
     """Últimos editais reais já consultados, guardados no SQLite."""
     with connect() as db:
         rows = db.execute("SELECT record_json, fetched_at FROM opportunities WHERE source='PNCP' "
-                          "ORDER BY fetched_at DESC LIMIT 4000").fetchall()
+                          "ORDER BY fetched_at DESC LIMIT 20000").fetchall()
     records = []
     latest = ""
     for row in rows:
@@ -1809,7 +1810,10 @@ DEFAULT_QUERIES = tuple({"q": "", "city": "", "states": [], "sort": "date", "pag
 def warm_pncp_cache():
     """Deixa a primeira pagina pronta antes do primeiro visitante."""
     seed_fallback_from_db()
-    seed_reserve_now(seconds=6.0, max_requests=2, budget=0.0)
+    # Enche a reserva antes do primeiro visitante: 16 páginas cobrem hoje e
+    # ontem em todas as modalidades (~800 editais) em poucos segundos, e o
+    # coletor continua a partir daí.
+    collect_fallback_pages(seconds=25.0, max_requests=16)
     for params in DEFAULT_QUERIES:
         try:
             build_response(params)
