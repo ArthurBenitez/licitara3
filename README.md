@@ -60,15 +60,16 @@ Limites do plano gratuito, que fazem parte do comportamento esperado:
 
 ### Domínio próprio
 
-No Render, abra **Settings → Custom Domains → Add Custom Domain** e informe `licicred.com.br`: o `www.licicred.com.br` é criado junto e redireciona para o domínio raiz. O domínio precisa estar registrado (Registro.br) antes de apontar para o Render. Depois, no painel de DNS de quem hospeda o domínio, crie os registros:
+O domínio `licicred.com.br` está registrado no Registro.br e já foi adicionado ao serviço (**Settings → Custom Domains → Add Custom Domain**), junto com `www.licicred.com.br`, que redireciona para o endereço sem `www`. Falta criar os apontamentos no DNS do Registro.br, que é quem responde hoje pelo domínio (`a.auto.dns.br` e `b.auto.dns.br`):
 
-| Tipo | Nome | Valor |
-| --- | --- | --- |
-| CNAME | `www` | `licitara-ncav.onrender.com` |
-| CNAME (ou ALIAS/ANAME) | `@` | `licitara-ncav.onrender.com` |
-| A (só se o provedor não aceitar CNAME/ALIAS na raiz) | `@` | `216.24.57.1` |
+1. Entre em `registro.br` → **Meus domínios** → `licicred.com.br`.
+2. Na seção **DNS**, confirme que está selecionado **Utilizar DNS do Registro.br** e abra **Configurar zona DNS**. Se aparecer **Configurar endereçamento**, ative o **Modo avançado** (a primeira ativação pode levar até 2 horas para liberar a edição).
+3. **Nova entrada** → tipo **A**, **Nome** em branco (o próprio domínio, porque o Registro.br não aceita CNAME na raiz), **Endereço IPv4** `216.24.57.1` → **Adicionar**.
+4. **Nova entrada** → tipo **CNAME**, **Nome** `www`, **Nome do servidor** `licitara-ncav.onrender.com` → **Adicionar**.
+5. Não crie registros **AAAA** (o Render usa IPv4) e apague qualquer apontamento antigo para a raiz ou para `www`. Clique em **Salvar alterações**.
+6. Volte ao Render em **Settings → Custom Domains** e clique em **Verify** em `licicred.com.br` e `www.licicred.com.br`. O certificado TLS é emitido sozinho depois que o DNS propagar (de minutos a algumas horas).
 
-O alvo `licitara-ncav.onrender.com` é o endereço atual do serviço no Render: ele não muda ao trocar de domínio (para trocá-lo, renomeie o serviço em **Settings → Name**). Remova registros `AAAA` e qualquer redirecionamento antigo do domínio raiz. O Render emite o certificado TLS sozinho depois que o DNS propagar (basta clicar em **Verify** na mesma tela). Nenhuma alteração no código é necessária: o servidor atende qualquer domínio.
+O alvo `licitara-ncav.onrender.com` é o endereço atual do serviço no Render: ele não muda ao trocar de domínio (para trocá-lo, renomeie o serviço em **Settings → Name**). Nenhuma alteração no código é necessária: o servidor atende qualquer domínio.
 
 ### Opção 2 — VPS própria (Docker + proxy HTTPS)
 
