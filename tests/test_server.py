@@ -247,7 +247,8 @@ class PublicApiTests(unittest.TestCase):
         with patch.object(server, "fetch_opportunities", return_value={"opportunities": [opportunity], "total": 1,
                                                                      "page": 1, "pages": 1, "source": "PNCP",
                                                                      "updated_at": "2026-11-23T12:00:00"}), \
-             patch.object(server, "get_indexed_opportunities", return_value=[opportunity]):
+             patch.object(server, "get_indexed_opportunities", return_value=[opportunity]), \
+             patch.object(server, "chat_index_candidates", return_value=[]):
             status, result = self.request("/api/chat", {"message": "material de limpeza", "products": []})
         self.assertEqual(status, 200, result)
         self.assertIn("material de limpeza", result["answer"])
@@ -275,6 +276,32 @@ class PublicApiTests(unittest.TestCase):
                                                  "products": ["Cadeira", "Bomba hidráulica", "Comunicação visual"]})
         self.assertEqual([x["id"] for x in result["opportunities"]], ["111-1-1/2026", "111-1-3/2026"])
         self.assertEqual(result["total"], 2)
+
+    def test_chat_finds_a_tender_by_agency_and_city(self):
+        hit = {"numero_controle_pncp": "00509968000148-1-003340/2026", "orgao_cnpj": "00509968000148",
+               "ano": 2026, "numero_sequencial": 3340, "orgao_nome": "TRIBUNAL SUPERIOR DO TRABALHO",
+               "unidade_nome": "TRIBUNAL REGIONAL DO TRABALHO DA 12A.REGIAO",
+               "municipio_nome": "Florianópolis", "uf": "SC",
+               "description": "Contratação de apoio administrativo na área de odontologia",
+               "situacao_nome": "Divulgada no PNCP",
+               "data_publicacao_pncp": datetime.now().isoformat(timespec="seconds")}
+        with patch.object(server, "fetch_opportunities", return_value={"opportunities": [], "total": 0,
+                                                                     "page": 1, "pages": 1}), \
+             patch.object(server, "get_indexed_opportunities", return_value=[]), \
+             patch.object(server, "compra_detail", return_value={
+                 "dataEncerramentoProposta": (datetime.now() + timedelta(days=5)).isoformat(timespec="seconds"),
+                 "dataAberturaProposta": datetime.now().isoformat(timespec="seconds"),
+                 "dataPublicacaoPncp": datetime.now().isoformat(timespec="seconds"),
+                 "situacaoCompraNome": "Divulgada no PNCP", "valorTotalEstimado": 80000.0}), \
+             patch.object(server, "cached_index", return_value=({"items": [hit]}, server.time.time())):
+            status, result = self.request("/api/chat", {
+                "message": "Tem alguma licitação do Tribunal Regional do Trabalho em Florianópolis?",
+                "products": []})
+        self.assertEqual(status, 200, result)
+        self.assertEqual([r["id"] for r in result["opportunities"]], ["00509968000148-1-003340/2026"])
+        self.assertIn("TRIBUNAL REGIONAL DO TRABALHO", result["opportunities"][0]["orgao"])
+        self.assertIn("Florianópolis", result["answer"])
+        self.assertNotIn("Não encontrei", result["answer"])
 
     def test_opportunity_chat_answers_about_one_tender(self):
         record = {"id": "111-1-1/2026", "titulo": "Aquisição de cadeiras giratórias", "orgao": "Prefeitura",

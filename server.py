@@ -253,7 +253,7 @@ def product_matches(text, product):
 
 def record_text(record):
     return " ".join(str(record.get(key) or "") for key in
-                    ("titulo", "orgao", "cidade", "numero", "modalidade", "status"))
+                    ("titulo", "orgao", "unidade", "cidade", "numero", "modalidade", "status"))
 
 
 def pncp_parts(item_id):
@@ -333,10 +333,20 @@ def cached_json(url, refresh=False):
 
 
 def fetch_index_json(url):
+    # O PNCP às vezes derruba a conexão sem responder; uma segunda tentativa
+    # evita que a busca do chat termine como "não encontrei" por falha de rede.
     request = urllib.request.Request(url, headers=INDEX_HEADERS)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = response.read().decode("utf-8", errors="replace").strip()
-    return json.loads(raw) if raw else {}
+    last_error = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                raw = response.read().decode("utf-8", errors="replace").strip()
+            return json.loads(raw) if raw else {}
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(1.5)
+    raise last_error
 
 
 def cached_index(url, refresh=False):
@@ -384,13 +394,19 @@ def index_record(hit):
     url = f"https://pncp.gov.br/app/editais/{cnpj}/{year}/{sequence}" if cnpj and year and sequence else ""
     title = clean(hit.get("description")) or clean(hit.get("title")) or "Objeto não informado"
     value = hit.get("valor_total_estimado")
+    # O índice separa o órgão superior (ex.: Tribunal Superior do Trabalho) da
+    # unidade que compra (ex.: TRT da 12ª Região). Quem pergunta pelo TRT precisa
+    # ver a unidade, então ela vem primeiro.
+    unit = clean(hit.get("unidade_nome"))
+    agency = clean(hit.get("orgao_nome"))
     return {
         "id": control,
         "modalidade": clean(hit.get("modalidade_licitacao_nome")) or "Modalidade não informada",
         "status": clean(hit.get("situacao_nome")) or "Status não informado",
         "origem": clean(hit.get("usuario_nome")) or "PNCP",
         "titulo": title[:800],
-        "orgao": clean(hit.get("orgao_nome")) or "Órgão não informado",
+        "orgao": unit or agency or "Órgão não informado",
+        "unidade": unit or agency,
         "cidade": clean(hit.get("municipio_nome")) or "Município não informado",
         "uf": clean(hit.get("uf")),
         "numero": clean(hit.get("numero")) or "Não informado",
@@ -402,12 +418,129 @@ def index_record(hit):
     }
 
 
-def recent_index_hit(hit):
-    """O índice não publica prazos: só vale como oportunidade o que é recente e segue divulgado."""
+# Siglas que as pessoas usam no dia a dia e que o PNCP grava por extenso.
+CHAT_ORG_ALIASES = {
+    "trt": ("tribunal", "regional", "trabalho"),
+    "tst": ("tribunal", "superior", "trabalho"),
+    "tre": ("tribunal", "regional", "eleitoral"),
+    "tse": ("tribunal", "superior", "eleitoral"),
+    "stj": ("superior", "tribunal", "justica"),
+    "stf": ("supremo", "tribunal", "federal"),
+    "tj": ("tribunal", "justica"),
+    "mp": ("ministerio", "publico"),
+    "ifsc": ("instituto", "federal", "santa", "catarina"),
+    "ufsc": ("universidade", "federal", "santa", "catarina"),
+}
+
+
+def chat_index_candidates(terms, states, question_text="", recent_only=True):
+    """Pesquisa o acervo inteiro do PNCP para a pergunta do chat.
+
+    Sem isso o chat só enxergava os registros mais recentes já baixados; um
+    órgão como o TRT da 12ª Região em Florianópolis podia existir no PNCP e
+    nunca aparecer. O índice pesquisa objeto, itens, órgão e unidade.
+    """
+    term = " ".join(dict.fromkeys(term for term in terms if term))[:120].strip()
+    if not term:
+        return []
+    ufs = states if 0 < len(states) <= 4 else [None]
+    hits = {}
+    all_hits = {}
+
+    def query_index(url):
+        # O PNCP derruba conexões de vez em quando; uma segunda tentativa evita
+        # que a pergunta termine como "não encontrei" por falha passageira.
+        for attempt in range(3):
+            try:
+                return cached_index(url)[0]
+            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                if attempt == 2:
+                    return {}
+                time.sleep(0.5 * (attempt + 1))
+        return {}
+
+    def accept(payload, uf):
+        for hit in payload.get("items") or []:
+            control = clean(hit.get("numero_controle_pncp"))
+            if not control:
+                continue
+            # Guarda também os antigos: é por eles que o órgão é identificado
+            # para a busca seguinte, mesmo que já não sirvam como oportunidade.
+            all_hits.setdefault(control, hit)
+            if recent_only and not recent_index_hit(hit):
+                continue
+            if not recent_only and not index_hit_divulged(hit):
+                continue
+            hits.setdefault(control, hit)
+
+    for uf in ufs:
+        accept(query_index(index_query_url(term, 1, uf)), uf)
+
+    # O resultado genérico pode trazer só publicações antigas do órgão. O índice
+    # também aceita o CNPJ: com ele vêm as publicações mais recentes daquela
+    # unidade, que é o que responde "tem licitação do TRT?" com precisão.
+    agencies = []
+    for hit in all_hits.values():
+        agency_text = fold_text(f"{hit.get('orgao_nome') or ''} {hit.get('unidade_nome') or ''}")
+        matches = sum(1 for item in dict.fromkeys(terms) if item and item in agency_text)
+        city_hit = bool(question_text) and bool(hit.get("municipio_nome")) \
+            and fold_text(hit.get("municipio_nome")) in question_text
+        cnpj = clean(hit.get("orgao_cnpj"))
+        if cnpj and agency_text and (city_hit or matches >= 3):
+            agencies.append((1 if city_hit else 0, matches, cnpj, clean(hit.get("uf"))))
+    agencies.sort(reverse=True)
+    seen_agencies = set()
+    for _city, _matches, cnpj, uf_hint in agencies:
+        if cnpj in seen_agencies or len(seen_agencies) >= 2:
+            continue
+        seen_agencies.add(cnpj)
+        targets = [uf_hint] if uf_hint else ufs
+        for uf in targets:
+            accept(query_index(index_query_url(cnpj, 1, uf)), uf)
+    return [record for record in (index_record(hit) for hit in hits.values()) if record]
+
+
+def compra_detail(record):
+    """Detalhe oficial da contratação (prazos e situação) para um item do índice."""
+    cnpj = clean(record.get("orgao_cnpj"))
+    year, sequence = record.get("ano"), record.get("sequencial")
+    if not (cnpj and year and sequence):
+        return {}
+    url = (f"{PNCP_BASE}/v1/orgaos/{urllib.parse.quote(cnpj)}/compras/{year}/{sequence}")
+    try:
+        payload, _stamp = cached_json(url)
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def enrich_index_record(record):
+    """Completa um resultado do índice com os prazos oficiais antes de exibi-lo."""
+    if record.get("sessao"):
+        return record
+    detail = compra_detail(record)
+    if not detail:
+        return record
+    record["sessao"] = detail.get("dataEncerramentoProposta") or detail.get("dataAberturaProposta") or ""
+    record["abertura"] = detail.get("dataAberturaProposta") or record.get("abertura") or ""
+    record["publicacao"] = detail.get("dataPublicacaoPncp") or record.get("publicacao")
+    record["status"] = detail.get("situacaoCompraNome") or record.get("status")
+    if detail.get("valorTotalEstimado") is not None:
+        record["valor"] = detail.get("valorTotalEstimado")
+    return record
+
+
+def index_hit_divulged(hit):
+    """O edital ainda está divulgado (não cancelado, não revogado)."""
     if hit.get("cancelado"):
         return False
     status = fold_text(hit.get("situacao_nome"))
-    if status and not any(word in status for word in ("divulgada", "publicada", "aberta", "andamento")):
+    return not status or any(word in status for word in ("divulgada", "publicada", "aberta", "andamento"))
+
+
+def recent_index_hit(hit):
+    """O índice não publica prazos: só vale como oportunidade o que é recente e segue divulgado."""
+    if not index_hit_divulged(hit):
         return False
     published = _parse_moment(hit.get("data_publicacao_pncp"))
     return bool(published) and published >= datetime.now() - timedelta(days=INDEX_RECENT_DAYS)
@@ -481,7 +614,10 @@ def normalize(record):
         "id": control or secrets.token_hex(8), "modalidade": record.get("modalidadeNome") or "Modalidade não informada",
         "status": record.get("situacaoCompraNome") or "Status não informado",
         "origem": record.get("usuarioNome") or "PNCP", "titulo": record.get("objetoCompra") or "Objeto não informado",
-        "orgao": org.get("razaoSocial") or unit.get("nomeUnidade") or "Órgão não informado",
+        # A unidade que compra é mais específica que o órgão superior: o TRT da
+        # 12ª Região aparece como unidade do Tribunal Superior do Trabalho.
+        "orgao": unit.get("nomeUnidade") or org.get("razaoSocial") or "Órgão não informado",
+        "unidade": unit.get("nomeUnidade") or org.get("razaoSocial") or "",
         "cidade": unit.get("municipioNome") or "Município não informado", "uf": unit.get("ufSigla") or "",
         "numero": record.get("numeroCompra") or "Não informado",
         "sessao": record.get("dataEncerramentoProposta") or record.get("dataAberturaProposta"),
@@ -1376,7 +1512,7 @@ def describe_opportunity(record, items, question, products=None):
 
 def ask_ai(question, opportunities, products, items=None, history=None, focus=False):
     context = [{
-        "title": r["titulo"], "agency": r["orgao"], "city": r["cidade"], "state": r["uf"],
+        "title": r["titulo"], "agency": r["orgao"], "unit": r.get("unidade"), "city": r["cidade"], "state": r["uf"],
         "estimated_value": r["valor"], "proposal_deadline": r["sessao"], "opening": r.get("abertura"),
         "modality": r.get("modalidade"), "status": r.get("status"), "process_number": r.get("numero"),
         "pncp_id": r["pncp"], "official_url": r["url"], "matched_company_products": products
@@ -1662,13 +1798,25 @@ class Handler(BaseHTTPRequestHandler):
                 "abertos", "licitacao", "licitacoes", "edital", "editais", "empresa", "minha", "sobre",
                 "estado", "municipio", "prefeituras", "valor", "estimado", "estimadas", "recentes",
                 "fornecimento", "procurando", "oportunidades", "aberta", "aberto", "produto", "produtos",
-                "servico", "servicos", "existe", "estao", "tem", "de", "do", "da",
+                "servico", "servicos", "existe", "estao", "tem", "algum", "alguma", "alguns", "algumas", "ha", "de", "do", "da",
                 "em", "no", "na", "um", "uma", "com", "que", "meus", "minhas", "publicas", "futuras", "futura"
             }
             words = [w for w in re.findall(r"[\w]+", folded_question) if len(w) > 3 and w not in stop_words]
             period = "future" if "futur" in folded_question else "open"
-            result = fetch_opportunities({"q": "", "states": [], "products": [], "sort": "date", "period": period})
-            records = get_indexed_opportunities() or result["opportunities"]
+            preliminary = [w for w in words if w not in stop_words and not w.isdigit()]
+            if preliminary and period == "open":
+                # Pergunta com assunto definido: o índice do PNCP responde melhor
+                # e não precisa esperar a reserva nem a rota de propostas.
+                records = get_indexed_opportunities()
+            else:
+                try:
+                    result = fetch_opportunities({"q": "", "states": [], "products": [],
+                                                 "sort": "date", "period": period})
+                    records = get_indexed_opportunities() or result["opportunities"]
+                except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
+                    # A reserva local pode estar vazia ou fora do ar; o índice do
+                    # PNCP ainda consegue responder à pergunta.
+                    records = get_indexed_opportunities()
 
             requested_states = {
                 code for code, name in STATES_FOR_SEARCH
@@ -1677,47 +1825,119 @@ class Handler(BaseHTTPRequestHandler):
             for region, codes in REGIONS_FOR_SEARCH.items():
                 if fold_text(region) in folded_question:
                     requested_states.update(codes)
-            if requested_states:
-                records = [r for r in records if r.get("uf") in requested_states]
-
-            city_names = {r.get("cidade") for r in records if r.get("cidade")}
-            city_names.discard("Município não informado")
-            requested_cities = [city for city in city_names if len(fold_text(city)) > 3 and fold_text(city) in folded_question]
-            if requested_cities:
-                records = [r for r in records if any(fold_text(city) == fold_text(r.get("cidade")) for city in requested_cities)]
 
             min_match = re.search(r"(?:acima|maior|superior)\s+(?:a|de|que)?\s*(?:r\$\s*)?([\d.,]+)\s*(mil|k|milh(?:ao|oes))?", folded_question)
             minimum = None
             if min_match:
                 amount = float(min_match.group(1).replace(".", "").replace(",", "."))
                 minimum = amount * (1_000_000 if min_match.group(2) and min_match.group(2).startswith("milh") else 1_000 if min_match.group(2) else 1)
-                records = [r for r in records if isinstance(r.get("valor"), (int, float)) and r["valor"] >= minimum]
 
+            # Siglas como TRT viram o nome que o PNCP usa por extenso.
+            for abbr, expansion in CHAT_ORG_ALIASES.items():
+                if re.search(rf"\b{re.escape(abbr)}\b", folded_question):
+                    words.extend(expansion)
             for state_name in (name for _, name in STATES_FOR_SEARCH):
                 state_words = set(re.findall(r"[\w]+", fold_text(state_name)))
                 words = [w for w in words if w not in state_words]
-            for city in requested_cities:
-                city_words = set(re.findall(r"[\w]+", fold_text(city)))
-                words = [w for w in words if w not in city_words]
             query_terms = [w for w in words if w not in stop_words and not w.isdigit()]
             if min_match:
                 query_terms = [w for w in query_terms if not re.fullmatch(r"\d+k?", w)]
 
+            # O índice do PNCP pesquisa objeto, itens, órgão e unidade em todo o
+            # acervo; a reserva local só tem os últimos editais baixados.
+            index_terms = list(query_terms)
+            try:
+                indexed_extra = chat_index_candidates(index_terms, sorted(requested_states),
+                                                      folded_question)
+            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                indexed_extra = []
+            if requested_states:
+                records = [r for r in records if r.get("uf") in requested_states]
+                indexed_extra = [r for r in indexed_extra if r.get("uf") in requested_states]
+            known = {r["id"]: r for r in records if r.get("id")}
+            for extra in indexed_extra:
+                base = known.get(extra["id"])
+                if base is not None:
+                    for key, value in extra.items():
+                        if not base.get(key):
+                            base[key] = value
+                    continue
+                records.append(extra)
+                known[extra["id"]] = extra
+
+            city_names = {r.get("cidade") for r in records if r.get("cidade")}
+            city_names.discard("Município não informado")
+            requested_cities = [city for city in city_names if len(fold_text(city)) > 3 and fold_text(city) in folded_question]
+            if requested_cities:
+                records = [r for r in records if any(fold_text(city) == fold_text(r.get("cidade")) for city in requested_cities)]
+            for city in requested_cities:
+                city_words = set(re.findall(r"[\w]+", fold_text(city)))
+                query_terms = [w for w in query_terms if w not in city_words]
+
+            if minimum is not None:
+                records = [r for r in records if isinstance(r.get("valor"), (int, float)) and r["valor"] >= minimum]
+            if period == "open":
+                # Mantém a mesma regra da lista: processo vencido não aparece.
+                moment = datetime.now()
+                records = [r for r in records if not r.get("sessao") or not _is_expired(r["sessao"], moment)]
+
             def relevance(record):
-                title = fold_text(record.get("titulo"))
-                title_words = {singular_word(w) for w in re.findall(r"[\w]+", title)}
-                query_score = sum(1 for term in query_terms if term in title or singular_word(term) in title_words)
+                text = fold_text(record_text(record))
+                text_words = {singular_word(w) for w in re.findall(r"[\w]+", text)}
+                query_score = sum(1 for term in query_terms
+                                  if term in text or singular_word(term) in text_words)
+                agency = fold_text(f"{record.get('orgao') or ''} {record.get('unidade') or ''}")
+                agency_words = {singular_word(w) for w in re.findall(r"[\w]+", agency)}
+                agency_score = sum(1 for term in query_terms if singular_word(term) in agency_words)
                 product_terms = {singular_word(w) for p in product_names for w in re.findall(r"[\w]+", fold_text(p)) if len(w) > 4}
-                product_score = len(product_terms.intersection(title_words))
-                return query_score, product_score
+                product_score = len(product_terms.intersection(text_words))
+                return query_score, agency_score, product_score
 
             ranked = [(relevance(record), record) for record in records]
             if query_terms:
                 ranked = [(score, record) for score, record in ranked if score[0] > 0]
             elif not minimum and not requested_states and not requested_cities:
-                ranked = [(score, record) for score, record in ranked if score[1] > 0]
-            ranked.sort(key=lambda item: (item[0][0], item[0][1], item[1].get("sessao") or ""), reverse=True)
-            records = [record for _, record in ranked][:5]
+                ranked = [(score, record) for score, record in ranked if score[2] > 0]
+            ranked.sort(key=lambda item: (item[0][0], item[0][1], item[0][2], item[1].get("sessao") or ""), reverse=True)
+            # Resultados do índice não trazem prazo: consulta o detalhe oficial
+            # antes de exibir, para não oferecer processo que já encerrou.
+            records = []
+            checked = 0
+            moment = datetime.now()
+            for _score, record in ranked:
+                if len(records) >= 5 or checked >= 8:
+                    break
+                if not record.get("sessao"):
+                    record = enrich_index_record(record)
+                    checked += 1
+                    if not record.get("sessao"):
+                        continue
+                if _is_expired(record["sessao"], moment):
+                    continue
+                records.append(record)
+
+            closed_note = ""
+            if not records and period == "open" and index_terms:
+                # Não achou nada aberto: conta pelo menos o que o órgão publicou
+                # por último, em vez de responder só "não encontrei".
+                try:
+                    older = chat_index_candidates(index_terms, sorted(requested_states),
+                                                  folded_question, recent_only=False)
+                except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                    older = []
+                if requested_states:
+                    older = [r for r in older if r.get("uf") in requested_states]
+                if requested_cities:
+                    older = [r for r in older
+                             if any(fold_text(city) == fold_text(r.get("cidade")) for city in requested_cities)]
+                older.sort(key=lambda r: r.get("publicacao") or "", reverse=True)
+                if older:
+                    latest = enrich_index_record(older[0])
+                    when = format_moment(latest.get("publicacao"))
+                    closes = format_moment(latest.get("sessao")) if latest.get("sessao") else ""
+                    closed_note = (f" Localizei publicações do órgão no PNCP; a mais recente foi publicada em {when}"
+                                   + (f", com propostas encerradas em {closes}" if closes else "")
+                                   + f": «{latest.get('titulo')}».")
 
             if os.environ.get("OPENAI_API_KEY") and records:
                 return self.send_json(200, {"answer": ask_ai(question, records, product_names),
@@ -1726,7 +1946,7 @@ class Handler(BaseHTTPRequestHandler):
                 parts = ["Encontrei oportunidades na consulta ao PNCP. Confira os dados e os documentos na fonte oficial:"]
                 for item in records:
                     value = f"R$ {item['valor']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if isinstance(item["valor"], (int, float)) and item["valor"] else "valor não informado"
-                    parts.append(f"• {item['titulo']} — {item['cidade']}/{item['uf']}; {value}; sessão: {item['sessao'] or 'não informada'}. Itens: consulte o edital. Link: {item['url']}")
+                    parts.append(f"• {item['titulo']} — {item['orgao']} ({item['cidade']}/{item['uf']}); {value}; sessão: {item['sessao'] or 'não informada'}. Itens: consulte o edital. Link: {item['url']}")
                 answer = "\n\n".join(parts)
             else:
                 lower = question.casefold()
@@ -1739,8 +1959,17 @@ class Handler(BaseHTTPRequestHandler):
                     answer = ("Não encontrei licitações com abertura de propostas futura entre os registros publicados nos últimos "
                               f"{FUTURE_WINDOW_DAYS} dias no PNCP. Tente ajustar o período ou os filtros da central.")
                 else:
-                    answer = ("Não encontrei uma oportunidade correspondente entre os registros carregados do PNCP. Tente palavras-chave "
-                              "mais curtas ou ajuste os filtros da central. Não vou inventar editais, valores ou datas.")
+                    where = ""
+                    if requested_cities:
+                        where = " em " + ", ".join(dict.fromkeys(requested_cities))
+                    elif requested_states:
+                        where = " em " + ", ".join(sorted(requested_states))
+                    topic = " ".join(dict.fromkeys(query_terms))[:90]
+                    answer = (f"Não encontrei, nos editais publicados no PNCP que consultei{where}, uma licitação "
+                              f"com propostas abertas que corresponda a «{topic}».{closed_note} "
+                              "Tente citar o órgão por extenso ou pela sigla (por exemplo, “Tribunal Regional do "
+                              "Trabalho” ou “TRT”), confira o município e, se necessário, amplie a busca. "
+                              "Não vou inventar editais, valores ou datas.")
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError, OSError):
             answer = "O PNCP não respondeu neste momento. Posso orientar sobre a consulta: use termos objetivos, confira a data de encerramento das propostas e confirme sempre condições e requisitos no edital oficial."
         return self.send_json(200, {"answer": answer, "source": "PNCP", "grounded": True, "opportunities": records})
