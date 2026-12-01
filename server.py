@@ -473,8 +473,15 @@ def chat_index_candidates(terms, states, question_text="", recent_only=True):
                 continue
             hits.setdefault(control, hit)
 
+    # Uma busca só pelo município devolve muitos resultados; três páginas dão
+    # uma lista real em vez dos dez primeiros.
+    page_count = 2 if len(dict.fromkeys(term for term in terms if term)) <= 1 else 1
     for uf in ufs:
-        accept(query_index(index_query_url(term, 1, uf)), uf)
+        for page in range(1, page_count + 1):
+            payload = query_index(index_query_url(term, page, uf))
+            accept(payload, uf)
+            if len(payload.get("items") or []) < 10:
+                break
 
     # O resultado genérico pode trazer só publicações antigas do órgão. O índice
     # também aceita o CNPJ: com ele vêm as publicações mais recentes daquela
@@ -1799,15 +1806,64 @@ class Handler(BaseHTTPRequestHandler):
                 "estado", "municipio", "prefeituras", "valor", "estimado", "estimadas", "recentes",
                 "fornecimento", "procurando", "oportunidades", "aberta", "aberto", "produto", "produtos",
                 "servico", "servicos", "existe", "estao", "tem", "algum", "alguma", "alguns", "algumas", "ha", "de", "do", "da",
-                "em", "no", "na", "um", "uma", "com", "que", "meus", "minhas", "publicas", "futuras", "futura"
+                "em", "no", "na", "um", "uma", "com", "que", "meus", "minhas", "publicas", "futuras", "futura",
+                "apenas", "somente", "so", "todos", "todas", "total", "quanto", "quantos", "quantas", "valor", "valores",
+                "soma", "somando", "somar", "disponivel", "disponiveis", "site", "aqui", "lista", "listar", "mostrar",
+                "mostre", "ver", "quero", "queria", "gostaria", "pode", "poderia", "favor", "obrigado", "obrigada",
+                "oi", "ola", "bom", "boa", "dia", "tarde", "noite", "tudo", "bem", "ajuda", "ajudar", "funciona", "funcionam"
             }
             words = [w for w in re.findall(r"[\w]+", folded_question) if len(w) > 3 and w not in stop_words]
+
+            if any(greeting in folded_question for greeting in ("bom dia", "boa tarde", "boa noite", "oi", "ola")) \
+                    and len(folded_question) < 30:
+                return self.send_json(200, {
+                    "answer": ("Oi! Eu procuro licitações no PNCP para você. Pode perguntar pelo órgão (por exemplo, "
+                               "“TRT em Florianópolis”), por um produto ou pedir o total de valores disponíveis no site."),
+                    "source": "PNCP", "grounded": True, "opportunities": []})
+
+            asks_total = (("soma" in folded_question or "somand" in folded_question
+                           or "total" in folded_question
+                           or ("quanto" in folded_question and "custa" not in folded_question
+                               and "custo" not in folded_question))
+                          and any(word in folded_question for word in
+                                  ("valor", "valores", "reais", "disponiv", "site")))
+            if asks_total:
+                try:
+                    reserve, _stamps = fallback_records([], False)
+                except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                    reserve = []
+                moment = datetime.now()
+                opened = [r for r in reserve
+                          if not r.get("sessao") or not _is_expired(r["sessao"], moment)]
+                valued = [r for r in opened
+                          if isinstance(r.get("valor"), (int, float)) and r["valor"] > 0]
+                total_value = sum(r["valor"] for r in valued)
+                total_text = brl(total_value) if total_value else "R$ 0,00"
+                missing = len(opened) - len(valued)
+                if opened:
+                    answer = (f"Somando as {len(opened)} licitações com propostas abertas que estão no site agora, "
+                              f"o valor estimado chega a {total_text}. Desse total, {len(valued)} têm valor informado; "
+                              + (f"{missing} não traz valor no PNCP. " if missing == 1
+                                 else f"{missing} não trazem valor no PNCP. ")
+                              + "É a soma das estimativas oficiais, não um valor garantido de contrato. "
+                              "As maiores estão logo abaixo.")
+                else:
+                    answer = ("Ainda não há licitações abertas carregadas para somar. Assim que a lista terminar de "
+                              "carregar, é só perguntar de novo.")
+                largest = sorted(valued, key=lambda r: r["valor"], reverse=True)[:5]
+                return self.send_json(200, {"answer": answer, "source": "PNCP", "grounded": True,
+                                            "opportunities": largest})
             period = "future" if "futur" in folded_question else "open"
             preliminary = [w for w in words if w not in stop_words and not w.isdigit()]
             if preliminary and period == "open":
                 # Pergunta com assunto definido: o índice do PNCP responde melhor
-                # e não precisa esperar a reserva nem a rota de propostas.
-                records = get_indexed_opportunities()
+                # e não precisa esperar a reserva nem a rota de propostas. A
+                # reserva em memória entra junto para aproveitar o que já foi
+                # coletado (até 20 mil editais, não só os 1.000 do banco).
+                try:
+                    records, _stamps = fallback_records([], False)
+                except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                    records = get_indexed_opportunities()
             else:
                 try:
                     result = fetch_opportunities({"q": "", "states": [], "products": [],
@@ -1904,8 +1960,11 @@ class Handler(BaseHTTPRequestHandler):
             records = []
             checked = 0
             moment = datetime.now()
+            # Sem termo de assunto (só cidade/estado) a reserva já cobre a
+            # maioria; conferir menos prazos mantém a resposta rápida.
+            max_checks = 8 if query_terms else 4
             for _score, record in ranked:
-                if len(records) >= 5 or checked >= 8:
+                if len(records) >= 5 or checked >= max_checks:
                     break
                 if not record.get("sessao"):
                     record = enrich_index_record(record)
@@ -1943,10 +2002,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"answer": ask_ai(question, records, product_names),
                                             "source": "PNCP", "grounded": True, "opportunities": records})
             if records:
-                parts = ["Encontrei oportunidades na consulta ao PNCP. Confira os dados e os documentos na fonte oficial:"]
+                parts = ["Achei estas licitações no PNCP para você. Confira os dados e os documentos na fonte oficial:"]
                 for item in records:
-                    value = f"R$ {item['valor']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if isinstance(item["valor"], (int, float)) and item["valor"] else "valor não informado"
-                    parts.append(f"• {item['titulo']} — {item['orgao']} ({item['cidade']}/{item['uf']}); {value}; sessão: {item['sessao'] or 'não informada'}. Itens: consulte o edital. Link: {item['url']}")
+                    value = f"R$ {item['valor']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if isinstance(item.get("valor"), (int, float)) and item["valor"] else "valor não informado"
+                    parts.append(f"• {item.get('titulo') or 'Objeto não informado'} — {item.get('orgao') or 'Órgão não informado'} "
+                                 f"({item.get('cidade') or 'local não informado'}/{item.get('uf') or ''}); {value}; "
+                                 f"sessão: {item.get('sessao') or 'não informada'}. Itens: consulte o edital. "
+                                 f"Link: {item.get('url') or ''}")
                 answer = "\n\n".join(parts)
             else:
                 lower = question.casefold()
