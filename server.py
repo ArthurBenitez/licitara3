@@ -62,6 +62,9 @@ FALLBACK_QUEUE = tuple((back, code, page) for page in range(1, FALLBACK_PAGES + 
                        for back in range(FALLBACK_WINDOW_DAYS)
                        for code in FALLBACK_MODALITIES)
 FALLBACK_STORE = {}
+# Combinações (dia, modalidade) cujas páginas já acabaram: pedir a página 8 de
+# um dia que só tem 2 devolve vazio e gasta o limite do PNCP sem trazer edital.
+FALLBACK_EXHAUSTED = set()
 FALLBACK_LOCK = threading.Lock()
 FALLBACK_CURSOR = 0
 FALLBACK_STAMP = 0.0
@@ -563,16 +566,27 @@ def publicacao_page(code, page, back=0):
              "pagina": page, "tamanhoPagina": PAGE_SIZE}
     payload, stamp = cached_json(PNCP_BASE + "/v1/contratacoes/publicacao?"
                                  + urllib.parse.urlencode(query))
-    return [normalize(record) for record in payload.get("data") or []], stamp
+    total_pages = payload.get("totalPaginas")
+    return ([normalize(record) for record in payload.get("data") or []], stamp,
+            int(total_pages) if total_pages else 0)
 
 
 def remember_fallback(records):
-    """Acumula os editais recentes já baixados; o coletor só acrescenta novidades."""
+    """Acumula os editais recentes já baixados e atualiza os valores que mudaram."""
     global RESERVE_VERSION
     fresh = []
     with FALLBACK_LOCK:
         for record in records:
-            if record["id"] not in FALLBACK_STORE:
+            existing = FALLBACK_STORE.get(record["id"])
+            if existing is None:
+                FALLBACK_STORE[record["id"]] = record
+                fresh.append(record)
+                continue
+            changed = any(existing.get(key) != record.get(key) for key in
+                          ("valor", "publicacao", "sessao", "abertura", "status", "titulo", "orgao", "uf"))
+            if changed:
+                # O PNCP revisa o valor estimado e as datas depois da publicação:
+                # sem esta troca o site repetia o primeiro valor baixado para sempre.
                 FALLBACK_STORE[record["id"]] = record
                 fresh.append(record)
         if len(FALLBACK_STORE) > FALLBACK_TARGET:
@@ -607,9 +621,12 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
             # O PNCP pediu pausa: o ciclo termina e o coletor espera.
             break
         back, code, page = FALLBACK_QUEUE[index]
+        if (back, code) in FALLBACK_EXHAUSTED:
+            index += 1
+            continue
         attempt_started = time.time()
         try:
-            records, stamp = publicacao_page(code, page, back)
+            records, stamp, total_pages = publicacao_page(code, page, back)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             if RATE_LIMIT_UNTIL > time.time():
                 # 429 do PNCP: pausa e tenta a MESMA página, senão a coleta
@@ -629,6 +646,8 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
         remember_fallback(records)
         if stamp:
             FALLBACK_STAMP = stamp
+        if total_pages and page >= total_pages:
+            FALLBACK_EXHAUSTED.add((back, code))
         index += 1
         wait = FALLBACK_PACE - (time.time() - attempt_started)
         if wait > 0:
@@ -710,19 +729,16 @@ def fallback_collector():
     time.sleep(5)
     while True:
         try:
-            with FALLBACK_LOCK:
-                size = len(FALLBACK_STORE)
-            in_use = time.time() - FALLBACK_LAST_NEEDED < 1800
-            if not in_use or size >= FALLBACK_TARGET:
-                time.sleep(30)
-                continue
             if FALLBACK_CURSOR >= len(FALLBACK_QUEUE):
-                # Passou por todas as páginas: recomeça depois de meia hora para
-                # pegar o que foi publicado nesse meio-tempo.
-                if time.time() - FALLBACK_PASS_DONE < 1800:
+                # Passou por todas as páginas: recomeça em dez minutos para pegar
+                # o que foi publicado nesse meio-tempo. Antes esperava meia hora
+                # e parava de coletar quando ninguém visitava o site, então o
+                # total ficava travado até alguém voltar e esperar o intervalo.
+                if time.time() - FALLBACK_PASS_DONE < 600:
                     time.sleep(30)
                     continue
                 FALLBACK_CURSOR = 0
+                FALLBACK_EXHAUSTED.clear()
             made = collect_fallback_pages(seconds=120.0, max_requests=70)
             with FALLBACK_LOCK:
                 size = len(FALLBACK_STORE)
@@ -884,7 +900,10 @@ def fetch_opportunities(params):
     if period == "future":
         records = [r for r in unique if _is_after(r["abertura"], current_time) and (not r["sessao"] or not _is_expired(r["sessao"], current_time))]
     else:
-        records = [r for r in unique if not r["sessao"] or not _is_expired(r["sessao"], current_time)]
+        # A reserva guarda o que foi publicado, não só o que ainda recebe
+        # propostas: filtrar pelo encerramento deixava o total parado em ~1.500
+        # porque os editais antigos eram descartados na hora de exibir.
+        records = unique
 
     if query_terms:
         # Todos os termos precisam aparecer: com um termo só, a lista enchia de
@@ -949,9 +968,9 @@ def fetch_opportunities(params):
                                   "A lista cresce sozinha em segundo plano.")
         else:
             payload["warning"] = (f"Exibindo as {filtered_total} contratações publicadas no PNCP nos últimos "
-                                  f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
-                                  "oficiais de cada uma e as mais recentes no topo. A lista cresce sozinha "
-                                  "em segundo plano.")
+                                  f"{FALLBACK_WINDOW_DAYS} dias, com as datas oficiais de cada uma e as mais "
+                                  "recentes no topo; as que já encerraram propostas aparecem marcadas. "
+                                  "A lista cresce sozinha em segundo plano.")
     return payload
 
 def sort_recent(records):
@@ -1010,8 +1029,8 @@ def stored_result(params):
     current_time = datetime.now()
     period = params.get("period") or "open"
     if period == "future":
-        records = [r for r in records if _is_after(r.get("abertura"), current_time)]
-    records = [r for r in records if not r.get("sessao") or not _is_expired(r["sessao"], current_time)]
+        records = [r for r in records if _is_after(r.get("abertura"), current_time)
+                   and (not r.get("sessao") or not _is_expired(r["sessao"], current_time))]
     states = set(params.get("states") or [])
     if states:
         records = [r for r in records if r.get("uf") in states]

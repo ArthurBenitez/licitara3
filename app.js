@@ -5,7 +5,7 @@ const REGIONS = {Norte:["AC","AP","AM","PA","RO","RR","TO"],Nordeste:["AL","BA",
 const FILTER_KEY = "licicred:filters";
 const SAVED_KEY = "licicred:saved";
 const REFRESH_MS = 20000;
-const state = {catalog:{},products:[],states:[],city:"",period:"open",search:"",sort:"date",page:1,pages:1,total:0,view:"opportunities",saved:[],opportunities:[],filterTab:"region",filterSnapshot:null,loading:false,pendingLoad:false,signature:""};
+const state = {catalog:{},products:[],states:[],city:"",period:"open",search:"",sort:"date",page:1,pages:1,total:0,view:"opportunities",saved:[],opportunities:[],filterTab:"region",filterSnapshot:null,loading:false,pendingLoad:false,loadingMore:false,signature:""};
 
 function esc(value=""){return String(value).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function money(value){return typeof value==="number"&&Number.isFinite(value)?value.toLocaleString("pt-BR",{style:"currency",currency:"BRL"}):"Não informado";}
@@ -61,7 +61,7 @@ function showView(view){
   $("#saved-view").classList.add("hidden");
   $("#breadcrumb-current").textContent=({opportunities:"Oportunidades",saved:"Salvas"})[view]||"Oportunidades";
   if(view==="saved"){state.saved=readSaved();renderOpportunities(state.opportunities.filter(x=>state.saved.includes(x.id)))}
-  if(view==="opportunities"){renderOpportunities(state.opportunities);renderPagination()}
+  if(view==="opportunities"){renderOpportunities(state.opportunities);renderPagination();if(state.pages>1)ensureSentinel()}
 }
 function handleDocumentClick(e){
   const nav=e.target.closest("[data-view]");if(nav){showView(nav.dataset.view);toggleMobileSidebar(true);return}
@@ -116,19 +116,30 @@ async function loadOpportunities(force=false,quiet=false){
   if(force)query.set("refresh","1");
   try{
     const result=await api(`/api/opportunities?${query}`);
-    state.opportunities=result.opportunities||[];
-    state.pages=result.pages||1;
+    const incoming=result.opportunities||[];
+    if(quiet && state.opportunities.length){
+      const byId=new Map(state.opportunities.map(x=>[x.id,x]));
+      incoming.forEach(x=>{const existing=byId.get(x.id);if(existing)Object.assign(existing,x)});
+      const newOnes=incoming.filter(x=>!byId.has(x.id));
+      state.opportunities=newOnes.concat(state.opportunities);
+      state.pages=Math.max(state.pages||1,result.pages||1);
+    }else{
+      state.opportunities=incoming;
+      state.pages=result.pages||1;
+    }
     state.total=typeof result.total==="number"?result.total:state.opportunities.length;
     const banner=$("#source-label").closest(".source-banner");
     $("#source-label").textContent=result.demo?"Exemplos de demonstração · PNCP indisponível":result.fallback?"PNCP · publicações recentes, das mais novas para as mais antigas":result.stale?"PNCP sem resposta agora · exibindo a última consulta":state.period==="future"?"Licitações futuras · abertura de propostas adiante":"Dados oficiais consultados no PNCP";
     banner.classList.toggle("demo-banner",!!(result.demo||result.stale||result.fallback));
     $("#source-updated").textContent=result.updated_at?`Dados de ${new Date(result.updated_at).toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit",second:"2-digit"})}`:"";
     banner.title=result.warning||"A lista se atualiza sozinha a cada 20 segundos, com as contratações publicadas mais recentemente no topo. A fonte oficial é reconsultada em segundo plano; use Atualizar para forçar agora.";
-    const signature=state.opportunities.map(x=>x.id).join("|");
+    const signature=state.opportunities.map(x=>`${x.id}:${x.valor??""}:${x.sessao??""}:${x.status??""}`).join("|");
     const unchanged=quiet&&signature===state.signature;
     state.signature=signature;
-    if(!unchanged){updateMetrics(state.opportunities,result.total);renderOpportunities(state.view==="saved"?state.opportunities.filter(x=>state.saved.includes(x.id)):state.opportunities);}
-    $("#results-label").textContent=state.opportunities.length?`${state.opportunities.length} nesta página`:"";
+    if(!unchanged){renderOpportunities(state.view==="saved"?state.opportunities.filter(x=>state.saved.includes(x.id)):state.opportunities);}
+    updateMetrics(state.opportunities,state.total);
+    if(state.view==="opportunities" && state.pages>1) ensureSentinel();
+    $("#results-label").textContent=state.opportunities.length?`${state.opportunities.length} de ${state.total||state.opportunities.length} carregadas`:"";
     $("#nav-match-count").textContent=String(state.opportunities.filter(x=>x.match).length||"");
     renderFilterChips();
   }catch(error){
@@ -137,6 +148,55 @@ async function loadOpportunities(force=false,quiet=false){
   }finally{
     state.loading=false;
     if(state.pendingLoad){state.pendingLoad=false;loadOpportunities(true,true)}
+  }
+}
+function ensureSentinel(){
+  const list=$("#opportunity-list"); if(!list) return;
+  if($("#load-more-sentinel")) return;
+  const div=document.createElement("div"); div.id="load-more-sentinel"; div.className="load-more-sentinel";
+  list.append(div);
+  if(!window.__licicredLoadMoreObserver){
+    window.__licicredLoadMoreObserver=new IntersectionObserver(entries=>{ if(entries.some(e=>e.isIntersecting)) loadMoreOpportunities(); },{rootMargin:"300px"});
+  }
+  window.__licicredLoadMoreObserver.observe(div);
+}
+async function loadMoreOpportunities(){
+  if(state.loading || state.loadingMore) return;
+  if(state.page >= state.pages) return;
+  state.loadingMore=true;
+  const sentinel=$("#load-more-sentinel");
+  if(sentinel) sentinel.innerHTML=`<div class="loading-state"><div class="spinner"></div><p>Carregando mais licitações…</p></div>`;
+  try{
+    state.page += 1;
+    const query=new URLSearchParams();
+    if(state.search)query.set("q",state.search);
+    if(state.city)query.set("city",state.city);
+    if(state.sort)query.set("sort",state.sort);
+    query.set("page",String(state.page));
+    query.set("period",state.period);
+    state.states.forEach(code=>query.append("state",code));
+    state.products.forEach(product=>query.append("product",product));
+    const result=await api(`/api/opportunities?${query}`);
+    const newOpps=result.opportunities||[];
+    const seen=new Set(state.opportunities.map(x=>x.id));
+    const appended=newOpps.filter(x=>!seen.has(x.id));
+    state.opportunities=state.opportunities.concat(appended);
+    state.pages=result.pages||state.pages;
+    state.total=typeof result.total==="number"?result.total:state.total;
+    const list=$("#opportunity-list");
+    const s=$("#load-more-sentinel");
+    if(s) s.insertAdjacentHTML("beforebegin", appended.map(renderOpportunity).join(""));
+    else if(list) list.insertAdjacentHTML("beforeend", appended.map(renderOpportunity).join(""));
+    if(s) s.innerHTML="";
+    if(state.page < state.pages) ensureSentinel(); else { const ss=$("#load-more-sentinel"); if(ss) ss.remove(); }
+    $("#results-label").textContent=`${state.opportunities.length} de ${state.total||state.opportunities.length} carregadas`;
+    updateMetrics(state.opportunities,state.total);
+  }catch(error){
+    state.page=Math.max(1,state.page-1);
+    toast(error.message,"error");
+    const s=$("#load-more-sentinel"); if(s) s.innerHTML="";
+  }finally{
+    state.loadingMore=false;
   }
 }
 function startAutoRefresh(){
@@ -179,8 +239,9 @@ function renderOpportunity(item){
   const isSaved=state.saved.includes(item.id),demo=!!item.demo,location=[item.cidade,item.uf].filter(Boolean).join(" / ")||"Localidade não informada";
   const url=item.url&&!demo?item.url:"";
   const future=state.period==="future";
+  const closed=!future&&item.sessao&&new Date(item.sessao).getTime()<Date.now();
   return `<article class="opportunity-card ${demo?"demo-card":""}" id="op-${encodeURIComponent(item.id)}">
-    <div class="card-top"><span class="modality-tag">${esc(item.modalidade||"Modalidade não informada")}</span><span class="status-tag">${esc(item.status||"Status não informado")}</span><span class="origin-tag">${esc(item.origem||"PNCP")}</span>${future?'<span class="future-tag">Abertura futura</span>':""}${item.match?`<span class="match-tag" title="Este edital cita o item do seu perfil"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>${esc(item.matched_product?"Atende: "+item.matched_product:"Compatível com seu perfil")}</span>`:""}<div class="card-corner"><button class="save-button ${isSaved?"saved":""}" type="button" aria-label="${isSaved?"Remover dos salvos":"Salvar oportunidade"}" data-save-id="${esc(item.id)}"><svg viewBox="0 0 24 24"><path d="m12 17.3 6.2 3.7-1.6-7.1L22 9l-7.2-.6L12 2 9.2 8.4 2 9l5.4 4.9L5.8 21z"/></svg></button><button class="card-chat-button" type="button" data-card-chat="${esc(item.id)}" title="Perguntar à IA sobre esta oportunidade" aria-label="Perguntar à IA sobre esta oportunidade"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></svg><span>IA</span></button></div></div>
+    <div class="card-top"><span class="modality-tag">${esc(item.modalidade||"Modalidade não informada")}</span><span class="status-tag ${closed?"closed":""}">${esc(closed?"Propostas encerradas":item.status||"Status não informado")}</span><span class="origin-tag">${esc(item.origem||"PNCP")}</span>${future?'<span class="future-tag">Abertura futura</span>':""}${item.match?`<span class="match-tag" title="Este edital cita o item do seu perfil"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>${esc(item.matched_product?"Atende: "+item.matched_product:"Compatível com seu perfil")}</span>`:""}<div class="card-corner"><button class="save-button ${isSaved?"saved":""}" type="button" aria-label="${isSaved?"Remover dos salvos":"Salvar oportunidade"}" data-save-id="${esc(item.id)}"><svg viewBox="0 0 24 24"><path d="m12 17.3 6.2 3.7-1.6-7.1L22 9l-7.2-.6L12 2 9.2 8.4 2 9l5.4 4.9L5.8 21z"/></svg></button><button class="card-chat-button" type="button" data-card-chat="${esc(item.id)}" title="Perguntar à IA sobre esta oportunidade" aria-label="Perguntar à IA sobre esta oportunidade"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></svg><span>IA</span></button></div></div>
     <h3>${esc(item.titulo||"Objeto não informado")}</h3><p class="agency-name">${esc(item.orgao||"Órgão não informado")}</p>
     <div class="card-details"><div class="detail-item"><span>Cidade / UF</span><strong>${esc(location)}</strong></div><div class="detail-item"><span>Nº do edital</span><strong>${esc(item.numero||"Não informado")}</strong></div><div class="detail-item"><span>${future?"Abertura das propostas":"Encerramento das propostas"}</span><strong class="highlight">${esc(item.indexed&&!item.sessao?"Consultar no PNCP":dateTimeFmt(future&&item.abertura?item.abertura:item.sessao))}</strong></div><div class="detail-item"><span>Valor estimado</span><strong class="value">${esc(money(item.valor))}</strong></div><div class="detail-item"><span>Publicado em</span><strong>${esc(item.publicacao?dateTimeFmt(item.publicacao):"Não informado")}</strong></div><div class="detail-item"><span>ID PNCP</span><strong>${esc(item.pncp||"Não informado")}</strong></div></div>
     <div class="card-footer"><div class="card-buttons"><button class="button button-primary button-small card-button" type="button" ${demo?"data-demo-doc":`data-download-id="${esc(item.id)}" title="Baixar o arquivo do edital publicado pelo órgão"`}><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>Baixar edital</button><button class="button button-secondary button-small card-button" type="button" data-items-id="${esc(item.id)}" data-title="${esc(item.titulo||"Objeto não informado")}" data-org="${esc(item.orgao||"Órgão não informado")}" data-number="${esc(item.numero||"Não informado")}">Ver itens</button>${url?`<a class="button button-secondary button-small card-button" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Site oficial ↗</a>`:`<button class="button button-secondary button-small card-button" type="button" disabled title="Link oficial não disponibilizado">Site oficial ↗</button>`}</div><span class="card-source-meta">${demo?"EXEMPLO IDENTIFICADO COMO DEMONSTRAÇÃO":item.documentos==null?"Documentos: consulte a página oficial":"+"+item.documentos+" documento(s)"}</span></div>
