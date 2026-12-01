@@ -1812,8 +1812,9 @@ def warm_pncp_cache():
     seed_fallback_from_db()
     # Enche a reserva antes do primeiro visitante: 16 páginas cobrem hoje e
     # ontem em todas as modalidades (~800 editais) em poucos segundos, e o
-    # coletor continua a partir daí.
-    collect_fallback_pages(seconds=25.0, max_requests=16)
+    # coletor continua a partir daí. Usa a semeadura com trava para não haver
+    # duas varreduras mexendo no mesmo cursor.
+    seed_reserve_now(seconds=25.0, max_requests=16, budget=0.0)
     for params in DEFAULT_QUERIES:
         try:
             build_response(params)
