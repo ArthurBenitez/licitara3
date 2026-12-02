@@ -830,7 +830,7 @@ def wait_for_reserve(min_ready=1, timeout=8.0):
     return reserve_size() >= min_ready
 
 
-def seed_reserve_now(seconds=8.0, max_requests=3, budget=45.0):
+def seed_reserve_now(seconds=12.0, max_requests=8, budget=45.0):
     """Semeia a reserva sem repetir a tentativa a cada visita.
 
     O orcamento curto e o intervalo entre tentativas mantem a primeira tela
@@ -972,11 +972,11 @@ def fetch_opportunities(params):
         # sobre ela, sem chamadas extras ao índice.
         indexed = []
         stamps = []
-    if period == "open" and not products and page == 1 and not wait_for_reserve(20, 3.0):
+    if period == "open" and not products and page == 1 and not wait_for_reserve(20, 2.0):
         # Primeira visita de um processo novo: espera a primeira pagina do
         # aquecimento e, se ela nao vier, faz uma coleta curta. A rota de
         # propostas fica de fora: leva 8 s por pagina e quase sempre responde 429.
-        seed_reserve_now(seconds=6.0, max_requests=4, budget=0.0)
+        seed_reserve_now(seconds=10.0, max_requests=8, budget=0.0)
     if period == "future":
         try:
             raw, stamps = future_records(states, refresh)
@@ -1115,8 +1115,7 @@ def fetch_opportunities(params):
         else:
             payload["warning"] = (f"Exibindo as {filtered_total} contratações publicadas no PNCP nos últimos "
                                   f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
-                                  "oficiais de cada uma e as mais recentes no topo. A lista cresce sozinha "
-                                  "em segundo plano.")
+                                  "oficiais de cada uma. A lista cresce sozinha em segundo plano.")
     return payload
 
 def sort_recent(records):
@@ -2131,7 +2130,7 @@ def warm_pncp_cache():
     # ontem em todas as modalidades (~800 editais) em poucos segundos, e o
     # coletor continua a partir daí. Usa a semeadura com trava para não haver
     # duas varreduras mexendo no mesmo cursor.
-    seed_reserve_now(seconds=25.0, max_requests=16, budget=0.0)
+    seed_reserve_now(seconds=60.0, max_requests=40, budget=0.0)
     for params in DEFAULT_QUERIES:
         try:
             build_response(params)
