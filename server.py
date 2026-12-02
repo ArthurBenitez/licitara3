@@ -53,15 +53,30 @@ FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
 FALLBACK_PACE = 1.5
-# A reserva segue a lista do PNCP como ela é publicada: pega o dia mais novo e
-# percorre a lista dele da primeira página até o fim, na ordem da fonte, e só
-# depois passa para o dia anterior. Antes pulava de dia em dia atrás do que era
-# mais recente, o que enchia a tela de publicações recém-criadas (ainda sem
-# valor estimado e sem prazo de propostas) e deixava os editais já completos,
-# que estão nas páginas seguintes de cada lista, de fora da coleta.
-FALLBACK_QUEUE = tuple((back, code, page) for back in range(FALLBACK_WINDOW_DAYS)
-                       for code in FALLBACK_MODALITIES
-                       for page in range(1, FALLBACK_PAGES + 1))
+# A reserva começa com uma varredura larga dos últimos dias (uma ou duas
+# páginas de cada dia, de cada modalidade) para a tela já nascer com editais de
+# vários dias, e não só do dia de hoje. Depois percorre a lista de cada dia do
+# PNCP da primeira página até o fim, na ordem da fonte, e só então vai ao dia
+# anterior: assim os editais já completos (com valor e prazo), que ficam nas
+# páginas seguintes de cada lista, também entram na coleta.
+FALLBACK_SPREAD_DAYS = 7
+FALLBACK_SPREAD_PAGES = 2
+
+
+def build_fallback_queue():
+    spread = [(back, code, page)
+              for back in range(FALLBACK_SPREAD_DAYS)
+              for code in FALLBACK_MODALITIES
+              for page in range(1, FALLBACK_SPREAD_PAGES + 1)]
+    deep = [(back, code, page)
+            for back in range(FALLBACK_WINDOW_DAYS)
+            for code in FALLBACK_MODALITIES
+            for page in range(1, FALLBACK_PAGES + 1)
+            if back >= FALLBACK_SPREAD_DAYS or page > FALLBACK_SPREAD_PAGES]
+    return tuple(spread + deep)
+
+
+FALLBACK_QUEUE = build_fallback_queue()
 FALLBACK_STORE = {}
 # Combinações (dia, modalidade) cujas páginas já acabaram: pedir a página 8 de
 # um dia que só tem 2 devolve vazio e gasta o limite do PNCP sem trazer edital.
@@ -2137,11 +2152,12 @@ DEFAULT_QUERIES = tuple({"q": "", "city": "", "states": [], "sort": "date", "pag
 def warm_pncp_cache():
     """Deixa a primeira pagina pronta antes do primeiro visitante."""
     seed_fallback_from_db()
-    # Enche a reserva antes do primeiro visitante: 16 páginas cobrem hoje e
-    # ontem em todas as modalidades (~800 editais) em poucos segundos, e o
-    # coletor continua a partir daí. Usa a semeadura com trava para não haver
-    # duas varreduras mexendo no mesmo cursor.
-    seed_reserve_now(seconds=60.0, max_requests=40, budget=0.0)
+    # Enche a reserva antes do primeiro visitante: a fila começa pela primeira
+    # página de cada um dos últimos 7 dias em todas as modalidades, então 60
+    # requisições já cobrem mais de uma semana de publicações (~3.000 editais)
+    # em vez de só o dia de hoje. O coletor continua a partir daí. Usa a
+    # semeadura com trava para não haver duas varreduras mexendo no cursor.
+    seed_reserve_now(seconds=110.0, max_requests=60, budget=0.0)
     for params in DEFAULT_QUERIES:
         try:
             build_response(params)
