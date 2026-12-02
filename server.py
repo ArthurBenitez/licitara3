@@ -966,13 +966,12 @@ def fetch_opportunities(params):
     pages = 1
     indexed = []
     if products and period == "open":
-        # A varredura por página só enxerga o começo de cada UF e o objeto do
-        # edital, que costuma ser genérico. O índice do PNCP pesquisa objeto e
-        # itens de todo o acervo, então é ele que evita produto de fora.
-        try:
-            indexed, stamps = index_records(products, states, refresh)
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-            indexed = []
+        # O índice do PNCP pesquisa objeto e itens de todo o acervo, mas cada
+        # consulta extra aumenta o risco de "PNCP indisponível" por limite de
+        # requisições. A lista usa a coleta normal e o filtro por item roda
+        # sobre ela, sem chamadas extras ao índice.
+        indexed = []
+        stamps = []
     if period == "open" and not products and page == 1 and not wait_for_reserve(20, 3.0):
         # Primeira visita de um processo novo: espera a primeira pagina do
         # aquecimento e, se ela nao vier, faz uma coleta curta. A rota de
@@ -1086,7 +1085,8 @@ def fetch_opportunities(params):
     elif period == "future":
         records.sort(key=lambda r: (r["abertura"] or "", r["publicacao"] or ""))
     else:
-        sort_recent(records)
+        # Ordem natural de coleta (sem "mais recentes primeiro").
+        pass
 
     filtered_total = len(records)
     if local_filters or getattr(FETCH_STATE, "fallback", False):
@@ -1201,7 +1201,8 @@ def stored_result(params):
     if params.get("sort") == "value":
         records.sort(key=lambda r: (r.get("valor") is not None, r.get("valor") or 0), reverse=True)
     else:
-        sort_recent(records)
+        # Ordem natural de coleta (sem "mais recentes primeiro").
+        pass
     total = len(records)
     page = max(1, min(50, int(params.get("page") or 1)))
     start = (page - 1) * PAGE_SIZE
@@ -1899,6 +1900,9 @@ class Handler(BaseHTTPRequestHandler):
             if min_match:
                 query_terms = [w for w in query_terms if not re.fullmatch(r"\d+k?", w)]
 
+            # O índice do PNCP pesquisa objeto, itens, órgão e unidade em todo o
+            # acervo; a reserva local só tem os últimos editais baixados.
+            index_terms = list(query_terms)
             # O índice do PNCP pesquisa objeto, itens, órgão e unidade em todo o
             # acervo; a reserva local só tem os últimos editais baixados.
             index_terms = list(query_terms)

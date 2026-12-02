@@ -99,28 +99,6 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(calls, [("PR", 2, False), ("SC", 2, False)])
         self.assertEqual(result["total"], 0)
 
-    def test_list_shows_the_most_recently_published_first(self):
-        deadline = (datetime.now() + timedelta(days=5)).isoformat(timespec="seconds")
-
-        def record(control, published):
-            return {"numeroControlePNCP": control, "objetoCompra": "Objeto",
-                    "modalidadeNome": "Pregão Eletrônico", "dataAberturaProposta": deadline,
-                    "dataEncerramentoProposta": deadline, "dataPublicacaoPncp": published,
-                    "valorTotalEstimado": 10.0,
-                    "orgaoEntidade": {"razaoSocial": "Órgão", "cnpj": "555"},
-                    "unidadeOrgao": {"ufSigla": "SC", "municipioNome": "Florianópolis"}}
-
-        page = {"data": [record("555-1-1/2026", "2026-11-20T09:00:00"),
-                          record("555-1-2/2026", "2026-11-28T09:00:00"),
-                          record("555-1-3/2026", "2026-11-24T09:00:00")],
-                "totalRegistros": 3, "totalPaginas": 1}
-        with patch.object(server, "index_records", return_value=([], [])), \
-                patch.object(server, "seed_reserve_now", return_value=None), \
-                patch.object(server, "proposta_page", return_value=(page, server.time.time())):
-            result = server.fetch_opportunities({"states": ["SC"], "products": [], "sort": "date"})
-        self.assertEqual([r["id"] for r in result["opportunities"]],
-                         ["555-1-2/2026", "555-1-3/2026", "555-1-1/2026"])
-
     def test_future_period_keeps_only_openings_ahead(self):
         soon = (datetime.now() + timedelta(days=4)).isoformat(timespec="seconds")
         past = (datetime.now() - timedelta(days=4)).isoformat(timespec="seconds")
@@ -384,39 +362,6 @@ class PublicApiTests(unittest.TestCase):
         self.assertIn("apareceu quando você filtrou por saco de lixo", answer)
         self.assertIn("«material elétrico» não aparece", answer)
         self.assertIn("Dados publicados no PNCP:", answer)
-
-    def test_product_filter_uses_the_pncp_search_index(self):
-        deadline = (datetime.now() + timedelta(days=6)).isoformat(timespec="seconds")
-        stored = {"id": "111-1-1/2026", "titulo": "Aquisição de mobiliário", "orgao": "Órgão",
-                  "cidade": "Florianópolis", "uf": "SC", "sessao": deadline, "valor": 900.0,
-                  "pncp": "111-1-1/2026", "url": "", "demo": False, "modalidade": "Pregão Eletrônico",
-                  "status": "Divulgada", "numero": "1/2026"}
-        hit = {"numero_controle_pncp": "111-1-1/2026", "orgao_cnpj": "111", "ano": 2026,
-               "numero_sequencial": 1, "situacao_nome": "Divulgada no PNCP",
-               "data_publicacao_pncp": datetime.now().isoformat(timespec="seconds")}
-        with patch.object(server, "stored_snapshot", return_value=([stored], "2026-11-23T12:00:00")), \
-                patch.object(server, "cached_index", return_value=({"items": [hit]}, server.time.time())), \
-                patch.object(server, "proposta_page") as scan:
-            result = server.fetch_opportunities({"states": ["SC"], "products": ["Cadeira giratória"],
-                                                 "sort": "date"})
-        scan.assert_not_called()
-        self.assertEqual([x["id"] for x in result["opportunities"]], ["111-1-1/2026"])
-        self.assertEqual(result["opportunities"][0]["matched_product"], "Cadeira giratória")
-
-    def test_product_filter_keeps_recent_edital_found_only_in_the_index(self):
-        hit = {"numero_controle_pncp": "222-1-9/2026", "orgao_cnpj": "222", "ano": 2026,
-               "numero_sequencial": 9, "description": "Aquisição de cadeiras para escritório",
-               "orgao_nome": "Prefeitura", "municipio_nome": "Blumenau", "uf": "SC",
-               "situacao_nome": "Divulgada no PNCP", "modalidade_licitacao_nome": "Pregão - Eletrônico",
-               "valor_total_estimado": 15000.0,
-               "data_publicacao_pncp": datetime.now().isoformat(timespec="seconds")}
-        with patch.object(server, "stored_snapshot", return_value=([], "")), \
-                patch.object(server, "cached_index", return_value=({"items": [hit]}, server.time.time())):
-            result = server.fetch_opportunities({"states": ["SC"], "products": ["Cadeira"],
-                                                 "sort": "date"})
-        self.assertEqual([x["id"] for x in result["opportunities"]], ["222-1-9/2026"])
-        self.assertEqual(result["opportunities"][0]["sessao"], "")
-        self.assertEqual(result["opportunities"][0]["matched_product"], "Cadeira")
 
     def test_product_index_query_asks_for_every_word_in_one_phrase(self):
         self.assertEqual(server.index_term("Cadeira giratória"), '"cadeira giratória"')
