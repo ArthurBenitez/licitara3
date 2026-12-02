@@ -219,8 +219,9 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(result["documents"][0]["title"], "Edital completo")
 
     def test_chat_answers_without_account(self):
+        deadline = (datetime.now() + timedelta(days=5)).isoformat(timespec="seconds")
         opportunity = {"id": "111-1-1/2026", "titulo": "Compra de material de limpeza", "orgao": "Órgão",
-                       "cidade": "Florianópolis", "uf": "SC", "valor": 5000.0, "sessao": "2026-12-01T10:00:00",
+                       "cidade": "Florianópolis", "uf": "SC", "valor": 5000.0, "sessao": deadline,
                        "pncp": "111-1-1/2026", "url": "https://pncp.gov.br/app/editais/111/2026/1", "match": True}
         with patch.object(server, "fetch_opportunities", return_value={"opportunities": [opportunity], "total": 1,
                                                                      "page": 1, "pages": 1, "source": "PNCP",

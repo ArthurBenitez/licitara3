@@ -53,14 +53,15 @@ FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
 FALLBACK_PACE = 1.5
-# Varre os últimos 30 dias em largura, do dia mais novo para o mais antigo:
-# a página 1 de hoje em todas as modalidades, a página 1 de ontem, e assim por
-# diante, antes de descer para a página 2. Antes esgotava as 12 páginas de hoje
-# e, de madrugada, abria com dez editais e levava minutos para crescer. Agora o
-# topo da lista (o que o visitante vê) enche primeiro e o histórico vem depois.
-FALLBACK_QUEUE = tuple((back, code, page) for page in range(1, FALLBACK_PAGES + 1)
-                       for back in range(FALLBACK_WINDOW_DAYS)
-                       for code in FALLBACK_MODALITIES)
+# A reserva segue a lista do PNCP como ela é publicada: pega o dia mais novo e
+# percorre a lista dele da primeira página até o fim, na ordem da fonte, e só
+# depois passa para o dia anterior. Antes pulava de dia em dia atrás do que era
+# mais recente, o que enchia a tela de publicações recém-criadas (ainda sem
+# valor estimado e sem prazo de propostas) e deixava os editais já completos,
+# que estão nas páginas seguintes de cada lista, de fora da coleta.
+FALLBACK_QUEUE = tuple((back, code, page) for back in range(FALLBACK_WINDOW_DAYS)
+                       for code in FALLBACK_MODALITIES
+                       for page in range(1, FALLBACK_PAGES + 1))
 FALLBACK_STORE = {}
 # Combinações (dia, modalidade) cujas páginas já acabaram: pedir a página 8 de
 # um dia que só tem 2 devolve vazio e gasta o limite do PNCP sem trazer edital.
@@ -789,7 +790,9 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
         remember_fallback(records)
         if stamp:
             FALLBACK_STAMP = stamp
-        if total_pages and page >= total_pages:
+        if (total_pages and page >= total_pages) or not records:
+            # A lista daquele dia/modalidade acabou (ou veio vazia): não gasta
+            # requisições pedindo as páginas seguintes.
             FALLBACK_EXHAUSTED.add((back, code))
         index += 1
         wait = FALLBACK_PACE - (time.time() - attempt_started)
@@ -1089,6 +1092,10 @@ def fetch_opportunities(params):
         pass
 
     filtered_total = len(records)
+    # Soma de todo o valor estimado disponível, não só da página: é o número que
+    # a tela mostra como "valor estimado" no topo.
+    total_value = sum(r["valor"] for r in records
+                      if isinstance(r.get("valor"), (int, float)) and r["valor"] > 0)
     if local_filters or getattr(FETCH_STATE, "fallback", False):
         # Na reserva a lista vem inteira daqui: paginar é o que permite mostrar
         # milhares de contratações sem devolver tudo numa resposta só.
@@ -1102,7 +1109,8 @@ def fetch_opportunities(params):
 
     data_stamp = max(stamps) if stamps else time.time()
     fallback = bool(getattr(FETCH_STATE, "fallback", False))
-    payload = {"opportunities": page_records, "total": total, "page": page, "pages": pages,
+    payload = {"opportunities": page_records, "total": total, "total_value": total_value,
+               "page": page, "pages": pages,
                "period": period, "source": "PNCP (publicações recentes)" if fallback else "PNCP",
                "stale": bool(getattr(FETCH_STATE, "stale", False)), "fallback": fallback,
                "updated_at": datetime.fromtimestamp(data_stamp).isoformat(timespec="seconds")}
@@ -1203,9 +1211,12 @@ def stored_result(params):
         # Ordem natural de coleta (sem "mais recentes primeiro").
         pass
     total = len(records)
+    total_value = sum(r["valor"] for r in records
+                      if isinstance(r.get("valor"), (int, float)) and r["valor"] > 0)
     page = max(1, min(50, int(params.get("page") or 1)))
     start = (page - 1) * PAGE_SIZE
-    return {"opportunities": records[start:start + PAGE_SIZE], "total": total, "page": page,
+    return {"opportunities": records[start:start + PAGE_SIZE], "total": total,
+            "total_value": total_value, "page": page,
             "pages": max(1, -(-total // PAGE_SIZE)), "period": period, "source": "PNCP (cache)",
             "stale": True, "updated_at": latest or now()}
 

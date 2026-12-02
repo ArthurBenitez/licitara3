@@ -11,7 +11,23 @@ function esc(value=""){return String(value).replace(/[&<>"']/g,c=>({"&":"&amp;",
 function money(value){return typeof value==="number"&&Number.isFinite(value)?value.toLocaleString("pt-BR",{style:"currency",currency:"BRL"}):"Não informado";}
 function dateTimeFmt(value){if(!value)return"Não informado";const d=new Date(value);return Number.isNaN(d.getTime())?String(value):`${d.toLocaleDateString("pt-BR",{day:"2-digit",month:"short",year:"numeric"}).replace(".","")} · ${d.toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"})}`;}
 function isFuture(value){if(!value)return false;const d=new Date(value);return !Number.isNaN(d.getTime())&&d.getTime()>Date.now();}
-async function api(url,options={}){const response=await fetch(url,{credentials:"same-origin",...options,headers:{"Content-Type":"application/json",...(options.headers||{})}});let data={};try{data=await response.json()}catch{}if(!response.ok)throw new Error(data.error||"Não foi possível concluir a solicitação.");return data;}
+async function fetchWithRetry(url,options={}){
+  // O servidor gratuito hiberna e o PNCP às vezes segura a resposta: sem uma
+  // segunda tentativa o navegador mostrava "Failed to fetch" e a lista sumia.
+  const run=async()=>{
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),25000);
+    try{return await fetch(url,{...options,signal:controller.signal});}
+    finally{clearTimeout(timer);}
+  };
+  try{return await run();}
+  catch(first){
+    await new Promise(resolve=>setTimeout(resolve,1500));
+    try{return await run();}
+    catch{throw new Error("Sem conexão com o servidor agora. A lista que já está na tela continua valendo e será atualizada sozinha em instantes.");}
+  }
+}
+async function api(url,options={}){const response=await fetchWithRetry(url,{credentials:"same-origin",...options,headers:{"Content-Type":"application/json",...(options.headers||{})}});let data={};try{data=await response.json()}catch{}if(!response.ok)throw new Error(data.error||"Não foi possível concluir a solicitação.");return data;}
 function post(url,data){return api(url,{method:"POST",body:JSON.stringify(data)});}
 function toast(message,type="success"){const node=document.createElement("div");node.className=`toast ${type==="error"?"error":""}`;node.innerHTML=`<span class="toast-indicator"></span><span>${esc(message)}</span>`;$("#toast-region").append(node);setTimeout(()=>node.remove(),4300);}
 
@@ -132,19 +148,21 @@ async function loadOpportunities(force=false,quiet=false){
     $("#source-label").textContent=result.demo?"Exemplos de demonstração · PNCP indisponível":result.fallback?"PNCP · publicações recentes":result.stale?"PNCP sem resposta agora · exibindo a última consulta":state.period==="future"?"Licitações futuras · abertura de propostas adiante":"Dados oficiais consultados no PNCP";
     banner.classList.toggle("demo-banner",!!(result.demo||result.stale||result.fallback));
     $("#source-updated").textContent=result.updated_at?`Dados de ${new Date(result.updated_at).toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit",second:"2-digit"})}`:"";
-    banner.title=result.warning||"A lista se atualiza sozinha a cada 20 segundos, com as contratações publicadas mais recentemente no topo. A fonte oficial é reconsultada em segundo plano; use Atualizar para forçar agora.";
+    banner.title=result.warning||"A lista se atualiza sozinha a cada 20 segundos, na ordem em que as contratações são coletadas do PNCP. A fonte oficial é reconsultada em segundo plano; use Atualizar para forçar agora.";
     const signature=state.opportunities.map(x=>`${x.id}:${x.valor??""}:${x.sessao??""}:${x.status??""}`).join("|");
     const unchanged=quiet&&signature===state.signature;
     state.signature=signature;
     if(!unchanged){renderOpportunities(state.view==="saved"?state.opportunities.filter(x=>state.saved.includes(x.id)):state.opportunities);}
-    updateMetrics(state.opportunities,state.total);
+    updateMetrics(state.opportunities,state.total,result.total_value);
     if(state.view==="opportunities" && state.pages>1) ensureSentinel();
     $("#results-label").textContent=state.opportunities.length?`${state.opportunities.length} de ${state.total||state.opportunities.length} carregadas`:"";
     $("#nav-match-count").textContent=String(state.opportunities.filter(x=>x.match).length||"");
     renderFilterChips();
   }catch(error){
     if(!quiet&&list){list.innerHTML=`<div class="error-state"><div class="empty-state"><div><div class="empty-icon">!</div><h3>Não foi possível carregar os editais</h3><p>${esc(error.message)}</p><button id="retry-opportunities" class="button button-secondary button-small">Tentar novamente</button></div></div></div>`;$("#retry-opportunities").addEventListener("click",()=>loadOpportunities(true))}
-    else toast(error.message,"error");
+    else if(!quiet)toast(error.message,"error");
+    // A atualização automática falhou: mantém a lista atual na tela e tenta de
+    // novo no próximo ciclo, sem encher o canto de avisos repetidos.
   }finally{
     state.loading=false;
     if(state.pendingLoad){state.pendingLoad=false;loadOpportunities(true,true)}
@@ -190,7 +208,7 @@ async function loadMoreOpportunities(){
     if(s) s.innerHTML="";
     if(state.page < state.pages) ensureSentinel(); else { const ss=$("#load-more-sentinel"); if(ss) ss.remove(); }
     $("#results-label").textContent=`${state.opportunities.length} de ${state.total||state.opportunities.length} carregadas`;
-    updateMetrics(state.opportunities,state.total);
+    updateMetrics(state.opportunities,state.total,result.total_value);
   }catch(error){
     state.page=Math.max(1,state.page-1);
     toast(error.message,"error");
@@ -206,7 +224,7 @@ function startAutoRefresh(){
     loadOpportunities(false,true);
   },REFRESH_MS);
 }
-function updateMetrics(records,total){$("#metric-total").textContent=String(total??records.length);$("#metric-matches").textContent=String(records.filter(x=>x.match).length);const sum=records.reduce((s,x)=>s+(typeof x.valor==="number"&&x.valor>0?x.valor:0),0);$("#metric-value").textContent=sum?new Intl.NumberFormat("pt-BR",{style:"currency",currency:"BRL",notation:sum>10000000?"compact":"standard",maximumFractionDigits:sum>10000000?1:0}).format(sum):"—"}
+function updateMetrics(records,total,totalValue){$("#metric-total").textContent=String(total??records.length);$("#metric-matches").textContent=String(records.filter(x=>x.match).length);const sum=typeof totalValue==="number"&&totalValue>0?totalValue:records.reduce((s,x)=>s+(typeof x.valor==="number"&&x.valor>0?x.valor:0),0);$("#metric-value").textContent=sum?new Intl.NumberFormat("pt-BR",{style:"currency",currency:"BRL",notation:sum>10000000?"compact":"standard",maximumFractionDigits:sum>10000000?1:0}).format(sum):"—"}
 function updateProfileTags(){
   $("#profile-tags").innerHTML=state.products.length?state.products.slice(0,3).map(p=>`<span class="catalog-tag">${esc(p)}</span>`).join("")+(state.products.length>3?`<span class="catalog-tag">+${state.products.length-3}</span>`:""):'<span class="catalog-tag">Adicione produtos</span>';
   renderFilterChips();
