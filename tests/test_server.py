@@ -152,7 +152,7 @@ class PublicApiTests(unittest.TestCase):
                   "orgaoEntidade": {"razaoSocial": "Órgão", "cnpj": "555"},
                   "unidadeOrgao": {"ufSigla": "SC", "municipioNome": "Florianópolis"}}
 
-        def fake_fetch(url):
+        def fake_fetch(url, **_kwargs):
             if "contratacoes/proposta" in url:
                 raise urllib.error.URLError("sem resposta")
             return {"data": [record], "totalRegistros": 1, "totalPaginas": 1}
@@ -174,7 +174,7 @@ class PublicApiTests(unittest.TestCase):
                     "orgaoEntidade": {"razaoSocial": "Órgão", "cnpj": "555"},
                     "unidadeOrgao": {"ufSigla": "SC", "municipioNome": "Florianópolis"}}
 
-        def fake_fetch(url):
+        def fake_fetch(url, **_kwargs):
             if "contratacoes/proposta" in url:
                 raise urllib.error.URLError("sem resposta")
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)

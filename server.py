@@ -47,7 +47,7 @@ FALLBACK_WINDOW_DAYS = 30
 # Pregão Eletrônico, Dispensa, Inexigibilidade, Concorrências, Pregão
 # Presencial e Leilão. Dispensa e Inexigibilidade são as de maior volume.
 FALLBACK_MODALITIES = (6, 8, 9, 4, 5, 7, 1)
-FALLBACK_PAGES = 40
+FALLBACK_PAGES = 120
 FALLBACK_TARGET = 20000
 FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
@@ -58,7 +58,7 @@ FALLBACK_PACE = 1.5
 # até o fim, guardando todo edital que ainda recebe propostas. As janelas crescem
 # (7, 15 e 30 dias) para a lista começar com os últimos dias e ir ganhando o que
 # aparece mais atrás, sem nunca reordenar por data.
-FALLBACK_WINDOWS = (7, 15, 30)
+FALLBACK_WINDOWS = (2, 4, 8, 16, 30)
 
 
 def build_fallback_queue():
@@ -283,7 +283,7 @@ def _retry_delay(exc, attempt):
         return min(15, 5 * (attempt + 1))
 
 
-def fetch_json(url):
+def fetch_json(url, timeout=8):
     global LAST_API_REQUEST, RATE_LIMIT_UNTIL
     request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Licicred/1.0 (public PNCP data)"})
     for attempt in range(API_MAX_ATTEMPTS):
@@ -295,7 +295,7 @@ def fetch_json(url):
         if RATE_LIMIT_UNTIL > time.time():
             raise urllib.error.URLError("PNCP em limite de requisições")
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace").strip()
             return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -317,13 +317,13 @@ def fetch_json(url):
             time.sleep(1)
     return {}
 
-def cached_json(url, refresh=False):
+def cached_json(url, refresh=False, timeout=8):
     """Devolve o JSON e o instante em que ele foi realmente buscado no PNCP."""
     cached = API_CACHE.get(url)
     if cached and not refresh and time.time() - cached[0] < API_CACHE_TTL:
         return cached[1], cached[0]
     try:
-        payload = fetch_json(url)
+        payload = fetch_json(url) if timeout == 8 else fetch_json(url, timeout=timeout)
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         # PNCP limitou ou caiu: devolve o último dado real em vez de exemplos falsos.
         if cached:
@@ -716,8 +716,10 @@ def publicacao_page(code, page, window=FALLBACK_WINDOWS[0]):
     end = date.today().strftime("%Y%m%d")
     query = {"dataInicial": start, "dataFinal": end, "codigoModalidadeContratacao": code,
              "pagina": page, "tamanhoPagina": PAGE_SIZE}
+    # Uma janela de vários dias demora mais que uma única data no PNCP: sem
+    # este tempo limite maior a consulta estourava e o coletor ficava parado.
     payload, stamp = cached_json(PNCP_BASE + "/v1/contratacoes/publicacao?"
-                                 + urllib.parse.urlencode(query))
+                                 + urllib.parse.urlencode(query), timeout=40)
     total_pages = payload.get("totalPaginas")
     return ([normalize(record) for record in payload.get("data") or []], stamp,
             int(total_pages) if total_pages else 0)
@@ -779,7 +781,7 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
         attempt_started = time.time()
         try:
             records, stamp, total_pages = publicacao_page(code, page, window)
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
             if RATE_LIMIT_UNTIL > time.time():
                 # 429 do PNCP: pausa e tenta a MESMA página, senão a coleta
                 # pula justamente as oportunidades que ainda faltavam.
@@ -789,6 +791,8 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
                 time.sleep(wait)
                 continue
             failures += 1
+            if failures == 1:
+                print(f"[coleta] falha em {window}d/{code}/p{page}: {exc!r}", flush=True)
             index += 1
             if failures >= 3:
                 break
@@ -2132,7 +2136,7 @@ def warm_pncp_cache():
     """Deixa a primeira pagina pronta antes do primeiro visitante."""
     seed_fallback_from_db()
     # Enche a reserva antes do primeiro visitante: a fila começa pela primeira
-    # página de cada modalidade na janela de 7 dias, então 60
+    # página de cada modalidade na janela de 2 dias, então 60
     # requisições já cobrem os últimos dias de publicações. O coletor continua a
     # partir daí, página a página, sem reordenar por data. Usa a
     # semeadura com trava para não haver duas varreduras mexendo no cursor.
