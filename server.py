@@ -40,40 +40,32 @@ FUTURE_WINDOW_DAYS = 15
 # (v1/contratacoes/publicacao) entrega 50 registros por página e o PNCP limita
 # o IP, então as contratações recentes são coletadas em segundo plano e
 # acumuladas aqui: sem isso a tela mostrava apenas as primeiras ~250.
-# Consultar vários dias de uma vez devolve as publicações mais antigas primeiro
-# (só 16 em 50 ainda recebiam propostas); por isso a coleta pergunta um dia por
-# vez, começando hoje, onde praticamente todas as contratações estão abertas.
+# A coleta não ordena nem prioriza as mais novas: consulta uma janela de dias e
+# percorre a lista na ordem em que o PNCP devolve, guardando o que ainda recebe
+# propostas — seja de hoje ou de um mês atrás.
 FALLBACK_WINDOW_DAYS = 30
 # Pregão Eletrônico, Dispensa, Inexigibilidade, Concorrências, Pregão
 # Presencial e Leilão. Dispensa e Inexigibilidade são as de maior volume.
 FALLBACK_MODALITIES = (6, 8, 9, 4, 5, 7, 1)
-FALLBACK_PAGES = 12
+FALLBACK_PAGES = 40
 FALLBACK_TARGET = 20000
 FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
 FALLBACK_PACE = 1.5
-# A reserva começa com uma varredura larga dos últimos dias (uma ou duas
-# páginas de cada dia, de cada modalidade) para a tela já nascer com editais de
-# vários dias, e não só do dia de hoje. Depois percorre a lista de cada dia do
-# PNCP da primeira página até o fim, na ordem da fonte, e só então vai ao dia
-# anterior: assim os editais já completos (com valor e prazo), que ficam nas
-# páginas seguintes de cada lista, também entram na coleta.
-FALLBACK_SPREAD_DAYS = 7
-FALLBACK_SPREAD_PAGES = 2
+# A reserva é montada na ordem da fonte, sem ir do mais novo para o mais antigo:
+# cada janela de dias é consultada de uma vez e as páginas são percorridas de 1
+# até o fim, guardando todo edital que ainda recebe propostas. As janelas crescem
+# (7, 15 e 30 dias) para a lista começar com os últimos dias e ir ganhando o que
+# aparece mais atrás, sem nunca reordenar por data.
+FALLBACK_WINDOWS = (7, 15, 30)
 
 
 def build_fallback_queue():
-    spread = [(back, code, page)
-              for back in range(FALLBACK_SPREAD_DAYS)
-              for code in FALLBACK_MODALITIES
-              for page in range(1, FALLBACK_SPREAD_PAGES + 1)]
-    deep = [(back, code, page)
-            for back in range(FALLBACK_WINDOW_DAYS)
-            for code in FALLBACK_MODALITIES
-            for page in range(1, FALLBACK_PAGES + 1)
-            if back >= FALLBACK_SPREAD_DAYS or page > FALLBACK_SPREAD_PAGES]
-    return tuple(spread + deep)
+    return tuple((window, code, page)
+                 for window in FALLBACK_WINDOWS
+                 for page in range(1, FALLBACK_PAGES + 1)
+                 for code in FALLBACK_MODALITIES)
 
 
 FALLBACK_QUEUE = build_fallback_queue()
@@ -718,10 +710,11 @@ def collect_proposta_pages(states, first_page, page_count, refresh):
     results.sort(key=lambda item: (item[0][0] or "", item[0][1]))
     return results
 
-def publicacao_page(code, page, back=0):
-    """Uma página das contratações publicadas no dia `back` (0 = hoje)."""
-    day = (date.today() - timedelta(days=back)).strftime("%Y%m%d")
-    query = {"dataInicial": day, "dataFinal": day, "codigoModalidadeContratacao": code,
+def publicacao_page(code, page, window=FALLBACK_WINDOWS[0]):
+    """Uma página das contratações publicadas nos últimos `window` dias."""
+    start = (date.today() - timedelta(days=window)).strftime("%Y%m%d")
+    end = date.today().strftime("%Y%m%d")
+    query = {"dataInicial": start, "dataFinal": end, "codigoModalidadeContratacao": code,
              "pagina": page, "tamanhoPagina": PAGE_SIZE}
     payload, stamp = cached_json(PNCP_BASE + "/v1/contratacoes/publicacao?"
                                  + urllib.parse.urlencode(query))
@@ -779,13 +772,13 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
         if RATE_LIMIT_UNTIL > time.time():
             # O PNCP pediu pausa: o ciclo termina e o coletor espera.
             break
-        back, code, page = FALLBACK_QUEUE[index]
-        if (back, code) in FALLBACK_EXHAUSTED:
+        window, code, page = FALLBACK_QUEUE[index]
+        if (window, code) in FALLBACK_EXHAUSTED:
             index += 1
             continue
         attempt_started = time.time()
         try:
-            records, stamp, total_pages = publicacao_page(code, page, back)
+            records, stamp, total_pages = publicacao_page(code, page, window)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             if RATE_LIMIT_UNTIL > time.time():
                 # 429 do PNCP: pausa e tenta a MESMA página, senão a coleta
@@ -808,7 +801,7 @@ def collect_fallback_pages(seconds=80.0, max_requests=18):
         if (total_pages and page >= total_pages) or not records:
             # A lista daquele dia/modalidade acabou (ou veio vazia): não gasta
             # requisições pedindo as páginas seguintes.
-            FALLBACK_EXHAUSTED.add((back, code))
+            FALLBACK_EXHAUSTED.add((window, code))
         index += 1
         wait = FALLBACK_PACE - (time.time() - attempt_started)
         if wait > 0:
@@ -1140,20 +1133,6 @@ def fetch_opportunities(params):
                                   f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
                                   "oficiais de cada uma. A lista cresce sozinha em segundo plano.")
     return payload
-
-def sort_recent(records):
-    """Publicacao mais recente primeiro, com desempates estaveis.
-
-    Antes a lista vinha pelo encerramento das propostas e mudava de ordem entre
-    uma atualizacao e outra. Duas ordenacoes estaveis (id e depois data) mantem
-    a lista previsivel entre as atualizacoes automaticas.
-    """
-    records.sort(key=lambda r: str(r.get("id") or ""))
-    records.sort(key=lambda r: (clean(r.get("publicacao")) or clean(r.get("abertura"))
-                                or clean(r.get("sessao")), clean(r.get("sessao"))),
-                 reverse=True)
-    return records
-
 
 def persist_opportunities(records):
     with connect() as db:
@@ -2153,9 +2132,9 @@ def warm_pncp_cache():
     """Deixa a primeira pagina pronta antes do primeiro visitante."""
     seed_fallback_from_db()
     # Enche a reserva antes do primeiro visitante: a fila começa pela primeira
-    # página de cada um dos últimos 7 dias em todas as modalidades, então 60
-    # requisições já cobrem mais de uma semana de publicações (~3.000 editais)
-    # em vez de só o dia de hoje. O coletor continua a partir daí. Usa a
+    # página de cada modalidade na janela de 7 dias, então 60
+    # requisições já cobrem os últimos dias de publicações. O coletor continua a
+    # partir daí, página a página, sem reordenar por data. Usa a
     # semeadura com trava para não haver duas varreduras mexendo no cursor.
     seed_reserve_now(seconds=110.0, max_requests=60, budget=0.0)
     for params in DEFAULT_QUERIES:
