@@ -43,12 +43,22 @@ FUTURE_WINDOW_DAYS = 15
 # A coleta não ordena nem prioriza as mais novas: consulta uma janela de dias e
 # percorre a lista na ordem em que o PNCP devolve, guardando o que ainda recebe
 # propostas — seja de hoje ou de um mês atrás.
-FALLBACK_WINDOW_DAYS = 30
-# Pregão Eletrônico, Dispensa, Inexigibilidade, Concorrências, Pregão
-# Presencial e Leilão. Dispensa e Inexigibilidade são as de maior volume.
-FALLBACK_MODALITIES = (6, 8, 9, 4, 5, 7, 1)
-FALLBACK_PAGES = 120
-FALLBACK_TARGET = 20000
+FALLBACK_WINDOW_DAYS = 60
+# Todas as modalidades que o PNCP publica: Pregão Eletrônico e Presencial,
+# Dispensa, Inexigibilidade, Concorrências, Leilão, Diálogo Competitivo,
+# Concurso, Credenciamento, Manifestação de Interesse e Pré-qualificação.
+FALLBACK_MODALITIES = (6, 8, 9, 4, 5, 7, 1, 2, 3, 12, 10, 11)
+# Quantas páginas cada janela percorre. O PNCP devolve 50 por página e a janela
+# de 30 dias tem mais de 1.300 páginas só em dispensa: com 120 páginas o coletor
+# lia menos de 10% de uma modalidade e deixava de fora justamente as publicações
+# mais novas, que são as que ainda recebem propostas. As janelas curtas vão
+# fundo; a de 60 dias, que é quase toda de processo já encerrado, vai mais rasa.
+FALLBACK_PAGES = {2: 400, 4: 400, 8: 400, 16: 400, 30: 400, 60: 120}
+# O universo de propostas abertas no PNCP passa de 27 mil editais. O teto fica
+# acima disso para nada ser descartado quando a coleta alcança o fim da lista.
+FALLBACK_TARGET = 30000
+# Quantas páginas a API entrega: 30 mil editais a 50 por página.
+MAX_PAGE = FALLBACK_TARGET // PAGE_SIZE
 FALLBACK_MIN_READY = 300
 # O PNCP responde 429 quando as requisições chegam a cada segundo; ~3 s entre
 # elas é o ritmo que a coleta sustenta sem parar o site inteiro.
@@ -58,13 +68,13 @@ FALLBACK_PACE = 1.5
 # até o fim, guardando todo edital que ainda recebe propostas. As janelas crescem
 # (7, 15 e 30 dias) para a lista começar com os últimos dias e ir ganhando o que
 # aparece mais atrás, sem nunca reordenar por data.
-FALLBACK_WINDOWS = (2, 4, 8, 16, 30)
+FALLBACK_WINDOWS = (2, 4, 8, 16, 30, 60)
 
 
 def build_fallback_queue():
     return tuple((window, code, page)
                  for window in FALLBACK_WINDOWS
-                 for page in range(1, FALLBACK_PAGES + 1)
+                 for page in range(1, FALLBACK_PAGES[window] + 1)
                  for code in FALLBACK_MODALITIES)
 
 
@@ -672,6 +682,14 @@ def _is_after(value, current_time):
     return moment > current_time if moment.tzinfo is None else moment > current_time.astimezone(moment.tzinfo)
 
 
+def open_proposal_url(page, uf=None):
+    final = (date.today() + timedelta(days=OPEN_WINDOW_DAYS)).strftime("%Y%m%d")
+    query = {"dataFinal": final, "pagina": page, "tamanhoPagina": PAGE_SIZE}
+    if uf:
+        query["uf"] = uf
+    return PNCP_BASE + "/v1/contratacoes/proposta?" + urllib.parse.urlencode(query)
+
+
 def proposta_page(uf, page, refresh):
     """Propostas abertas que encerram até OPEN_WINDOW_DAYS à frente.
 
@@ -683,11 +701,51 @@ def proposta_page(uf, page, refresh):
         # Falhou há pouco: nem tenta de novo agora, quem chama usa a rota de
         # publicações recentes.
         raise urllib.error.URLError("Rota de propostas abertas em falha recente")
-    final = (date.today() + timedelta(days=OPEN_WINDOW_DAYS)).strftime("%Y%m%d")
-    query = {"dataFinal": final, "pagina": page, "tamanhoPagina": PAGE_SIZE}
-    if uf:
-        query["uf"] = uf
-    return cached_json(PNCP_BASE + "/v1/contratacoes/proposta?" + urllib.parse.urlencode(query), refresh)
+    # Esta rota responde em 10 a 60 s: com o tempo limite padrão (8 s) ela
+    # falhava sempre e o site caía para as publicações recentes.
+    return cached_json(open_proposal_url(page, uf), refresh, timeout=45)
+
+
+# A rota de propostas abertas é a única que devolve só editais que ainda
+# recebem propostas: uma varredura de ~500 páginas rende mais de 20 mil
+# oportunidades, muito acima do que as publicações recentes rendem. Em troca
+# ela é lenta (10 a 60 s por página), então roda devagar em segundo plano e
+# nunca segura uma visita.
+PROPOSTA_PAGES = 600
+PROPOSTA_PACE = 1.0
+PROPOSTA_CURSOR = 0
+PROPOSTA_PASS_DONE = 0.0
+
+
+def collect_open_proposals(max_pages=6):
+    """Acumula na reserva as propostas abertas, página por página, na ordem da fonte."""
+    global PROPOSTA_CURSOR, PROPOSTA_PASS_DONE
+    added = 0
+    for _ in range(max_pages):
+        if RATE_LIMIT_UNTIL > time.time():
+            break
+        page = PROPOSTA_CURSOR + 1
+        if page > PROPOSTA_PAGES:
+            PROPOSTA_CURSOR = 0
+            PROPOSTA_PASS_DONE = time.time()
+            break
+        try:
+            payload, _stamp = cached_json(open_proposal_url(page), timeout=90)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            print(f"[propostas] falha na pagina {page}: {exc!r}", flush=True)
+            break
+        records = [normalize(record) for record in payload.get("data") or []]
+        added += remember_fallback(records)
+        PROPOSTA_CURSOR = page
+        total_pages = int(payload.get("totalPaginas") or 0)
+        if not records or (total_pages and page >= total_pages):
+            # Acabou a lista: só volta depois de meia hora, quando o PNCP já
+            # tiver publicado e reaberto outros processos.
+            PROPOSTA_CURSOR = 0
+            PROPOSTA_PASS_DONE = time.time()
+            break
+        time.sleep(PROPOSTA_PACE)
+    return added
 
 
 def collect_proposta_pages(states, first_page, page_count, refresh):
@@ -754,6 +812,28 @@ def remember_fallback(records):
         with FALLBACK_LOCK:
             RESERVE_VERSION += 1
     return len(fresh)
+
+
+def proposta_collector():
+    """Enche a reserva com a rota de propostas abertas enquanto houver visitante."""
+    time.sleep(10)
+    while True:
+        try:
+            if time.time() - FALLBACK_LAST_NEEDED > 1800 or reserve_size() >= FALLBACK_TARGET:
+                time.sleep(30)
+                continue
+            if PROPOSTA_CURSOR == 0 and time.time() - PROPOSTA_PASS_DONE < 1800:
+                time.sleep(60)
+                continue
+            made = collect_open_proposals(max_pages=6)
+            print(f"[propostas] {reserve_size()} editais na reserva (+{made} nesta rodada)",
+                  flush=True)
+            if RATE_LIMIT_UNTIL > time.time():
+                time.sleep(max(20.0, RATE_LIMIT_UNTIL - time.time()))
+            time.sleep(5)
+        except Exception as exc:  # banco travado, disco cheio, etc.
+            print(f"[propostas] erro inesperado: {exc!r}", flush=True)
+            time.sleep(60)
 
 
 def collect_fallback_pages(seconds=80.0, max_requests=18):
@@ -956,7 +1036,7 @@ def fetch_opportunities(params):
     FETCH_STATE.stale = False
     FETCH_STATE.fallback = False
     period = params.get("period") if params.get("period") in PERIODS else "open"
-    page = max(1, min(50, int(params.get("page") or 1)))
+    page = max(1, min(MAX_PAGE, int(params.get("page") or 1)))
     states = sorted({clean(s).upper() for s in params.get("states") or [] if clean(s).upper() in VALID_UFS})
     refresh = bool(params.get("refresh"))
 
@@ -1123,7 +1203,7 @@ def fetch_opportunities(params):
     fallback = bool(getattr(FETCH_STATE, "fallback", False))
     payload = {"opportunities": page_records, "total": total, "total_value": total_value,
                "page": page, "pages": pages,
-               "period": period, "source": "PNCP (publicações recentes)" if fallback else "PNCP",
+               "period": period, "source": "PNCP (acervo coletado)" if fallback else "PNCP",
                "stale": bool(getattr(FETCH_STATE, "stale", False)), "fallback": fallback,
                "updated_at": datetime.fromtimestamp(data_stamp).isoformat(timespec="seconds")}
     if fallback:
@@ -1133,9 +1213,9 @@ def fetch_opportunities(params):
                                   f"{FALLBACK_WINDOW_DAYS} dias com abertura de propostas adiante. "
                                   "A lista cresce sozinha em segundo plano.")
         else:
-            payload["warning"] = (f"Exibindo as {filtered_total} contratações publicadas no PNCP nos últimos "
-                                  f"{FALLBACK_WINDOW_DAYS} dias que ainda recebem propostas, com as datas "
-                                  "oficiais de cada uma. A lista cresce sozinha em segundo plano.")
+            payload["warning"] = (f"Exibindo as {filtered_total} contratações do PNCP que ainda recebem "
+                                  "propostas, de qualquer data de publicação, com as datas oficiais de "
+                                  "cada uma. A lista cresce sozinha em segundo plano.")
     return payload
 
 def persist_opportunities(records):
@@ -1211,7 +1291,7 @@ def stored_result(params):
     total = len(records)
     total_value = sum(r["valor"] for r in records
                       if isinstance(r.get("valor"), (int, float)) and r["valor"] > 0)
-    page = max(1, min(50, int(params.get("page") or 1)))
+    page = max(1, min(MAX_PAGE, int(params.get("page") or 1)))
     start = (page - 1) * PAGE_SIZE
     return {"opportunities": records[start:start + PAGE_SIZE], "total": total,
             "total_value": total_value, "page": page,
@@ -2182,6 +2262,7 @@ def main():
     print(f"Licicred disponível em http://{host}:{port}", flush=True)
     threading.Thread(target=warm_pncp_cache, daemon=True, name="pncp-cache-refresh").start()
     threading.Thread(target=fallback_collector, daemon=True, name="pncp-fallback-collector").start()
+    threading.Thread(target=proposta_collector, daemon=True, name="pncp-proposta-collector").start()
     try:
         httpd.serve_forever()
     finally:

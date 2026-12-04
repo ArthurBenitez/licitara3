@@ -145,7 +145,7 @@ async function loadOpportunities(force=false,quiet=false){
     }
     state.total=typeof result.total==="number"?result.total:state.opportunities.length;
     const banner=$("#source-label").closest(".source-banner");
-    $("#source-label").textContent=result.demo?"Exemplos de demonstração · PNCP indisponível":result.fallback?"PNCP · publicações recentes":result.stale?"PNCP sem resposta agora · exibindo a última consulta":state.period==="future"?"Licitações futuras · abertura de propostas adiante":"Dados oficiais consultados no PNCP";
+    $("#source-label").textContent=result.demo?"Exemplos de demonstração · PNCP indisponível":result.fallback?"PNCP · editais com propostas abertas":result.stale?"PNCP sem resposta agora · exibindo a última consulta":state.period==="future"?"Licitações futuras · abertura de propostas adiante":"Dados oficiais consultados no PNCP";
     banner.classList.toggle("demo-banner",!!(result.demo||result.stale||result.fallback));
     $("#source-updated").textContent=result.updated_at?`Dados de ${new Date(result.updated_at).toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit",second:"2-digit"})}`:"";
     banner.title=result.warning||"A lista se atualiza sozinha a cada 20 segundos, na ordem em que as contratações são coletadas do PNCP. A fonte oficial é reconsultada em segundo plano; use Atualizar para forçar agora.";

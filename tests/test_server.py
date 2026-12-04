@@ -28,6 +28,8 @@ class PublicApiTests(unittest.TestCase):
         server.FALLBACK_LAST_NEEDED = 0.0
         server.FALLBACK_SEEDED = False
         server.FALLBACK_LAST_SEED = 0.0
+        server.PROPOSTA_CURSOR = 0
+        server.PROPOSTA_PASS_DONE = 0.0
         self.old_wait_for_reserve = server.wait_for_reserve
         server.wait_for_reserve = lambda *args, **kwargs: False
         server.init_db()
@@ -49,6 +51,8 @@ class PublicApiTests(unittest.TestCase):
         server.FALLBACK_EXHAUSTED.clear()
         server.FALLBACK_CURSOR = 0
         server.FALLBACK_LAST_SEED = 0.0
+        server.PROPOSTA_CURSOR = 0
+        server.PROPOSTA_PASS_DONE = 0.0
         server.wait_for_reserve = self.old_wait_for_reserve
         self.temp_dir.cleanup()
 
@@ -162,6 +166,37 @@ class PublicApiTests(unittest.TestCase):
         self.assertTrue(result["fallback"], result)
         self.assertEqual([r["id"] for r in result["opportunities"]], ["555-1-9/2026"])
         self.assertIn("warning", result)
+
+    def test_fallback_queue_covers_every_window_and_modality(self):
+        windows = {window for window, _code, _page in server.FALLBACK_QUEUE}
+        codes = {code for _window, code, _page in server.FALLBACK_QUEUE}
+        self.assertEqual(windows, set(server.FALLBACK_WINDOWS))
+        self.assertEqual(codes, set(server.FALLBACK_MODALITIES))
+        deepest = max(page for window, _code, page in server.FALLBACK_QUEUE if window == 2)
+        self.assertEqual(deepest, server.FALLBACK_PAGES[2])
+        self.assertGreater(server.FALLBACK_PAGES[2], 200)
+
+    def test_open_proposal_collector_fills_the_reserve(self):
+        deadline = (datetime.now() + timedelta(days=6)).isoformat(timespec="seconds")
+
+        def record(page, index):
+            return {"numeroControlePNCP": f"999-1-{page}-{index}/2026", "objetoCompra": "Objeto aberto",
+                    "modalidadeNome": "Pregão Eletrônico", "dataAberturaProposta": deadline,
+                    "dataEncerramentoProposta": deadline, "valorTotalEstimado": 500.0,
+                    "orgaoEntidade": {"razaoSocial": "Órgão", "cnpj": "999"},
+                    "unidadeOrgao": {"ufSigla": "SC", "municipioNome": "Florianópolis"}}
+
+        def fake_fetch(url, **_kwargs):
+            self.assertIn("contratacoes/proposta", url)
+            page = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["pagina"][0])
+            return {"data": [record(page, i) for i in range(50)], "totalPaginas": 3}
+
+        with patch.object(server, "fetch_json", side_effect=fake_fetch), \
+                patch.object(server, "PROPOSTA_PACE", 0.0):
+            added = server.collect_open_proposals(max_pages=2)
+        self.assertEqual(added, 100)
+        self.assertEqual(server.PROPOSTA_CURSOR, 2)
+        self.assertEqual(server.reserve_size(), 100)
 
     def test_fallback_collects_pages_beyond_the_first_and_paginates(self):
         deadline = (datetime.now() + timedelta(days=5)).isoformat(timespec="seconds")
